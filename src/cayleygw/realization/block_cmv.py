@@ -46,7 +46,14 @@ class BlockCMVRealization(UnitaryMomentRealization):
     def without_matrices(self) -> "BlockCMVRealization":
         """Release the dense matrices as the base class does, and the cached assembly."""
 
-        return replace(self, matrix=None, _selector_state=None, _prefix=None)
+        return replace(
+            self,
+            matrix=None,
+            _selector_state=None,
+            _gpu_matrix=None,
+            _gpu_selector_state=None,
+            _prefix=None,
+        )
 
     def reclose(
         self,

@@ -17,6 +17,7 @@ from ..._helpers.validate import BoolArray, ComplexArray, FloatArray, _check
 from ...tools.parallel import evaluate_by_index
 from ...tools.records.realization import SectorClosureDiagnostics
 from .base import _atomic_matrix_moments, _ranking_key, _selection_key
+from .gpu_realization import gpu_congruence_transform, gpu_realization_active
 
 if TYPE_CHECKING:
     from ...tools.logger import Stages
@@ -176,13 +177,10 @@ def _finalize_sector_candidate(
             tolerances,
             scan,
         )
-        repaired = np.einsum(
-            "ap,kpq,bq->kab",
-            transform,
-            reconstructed,
-            transform.conj(),
-            optimize=True,
-        )
+        if gpu_realization_active(nodes.size):
+            repaired = gpu_congruence_transform(transform, reconstructed)
+        else:
+            repaired = transform @ reconstructed @ transform.conj().T
         repaired_residuals = np.linalg.norm(repaired - target, axis=(1, 2))
         redistributed_zeroth_weight = float(
             np.linalg.norm(repaired[0] - reconstructed[0], ord="fro")

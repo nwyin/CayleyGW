@@ -14,8 +14,14 @@ from scipy.linalg import get_blas_funcs, schur
 
 from ..._helpers import tolerances as limits
 from ..._helpers.errors import RefusalError, ValidationError
-from ..._helpers.gpu import gpu_eigh, use_gpu_eigh
 from ..._helpers.validate import ComplexArray, FloatArray, _check
+from .gpu_realization import (
+    gpu_atomic_matrix_moments,
+    gpu_conserved_fields,
+    gpu_realization_active,
+    gpu_unit_circle_atoms,
+    gpu_unitary_eigendecomposition,
+)
 
 if TYPE_CHECKING:
     from ...tools.records.realization import (
@@ -132,6 +138,9 @@ def _conserved_fields(
     normalized_thresholds: FloatArray,
     realization: str,
     suffix: str = "",
+    *,
+    gpu_matrix: Any | None = None,
+    gpu_selector: Any | None = None,
 ) -> dict[str, Any]:
     """Rebuild the supplied moments from ``U`` and ``E``, check them, and return the fields.
 
@@ -140,22 +149,45 @@ def _conserved_fields(
     """
 
     factor = normalization.support_factor
-    coupling = _check.readonly_complex(factor @ selector.conj().T, "coupling")
-    normalized_reconstructed, selector_state = _selector_moment_chain(
-        matrix, selector, normalization.n_max
-    )
-    reconstructed = _check.readonly_complex(
-        factor @ normalized_reconstructed @ factor.conj().T,
-        "reconstructed moments",
-    )
-    normalized_residuals = np.linalg.norm(
-        normalized_reconstructed - normalization.values,
-        axis=(1, 2),
-    )
-    residuals = np.linalg.norm(
-        reconstructed - normalization.source.values,
-        axis=(1, 2),
-    )
+    gpu_selector_state: Any = None
+    if gpu_realization_active(matrix.shape[0]):
+        (
+            coupling,
+            normalized_reconstructed,
+            reconstructed,
+            selector_state,
+            normalized_residuals,
+            residuals,
+            gpu_matrix,
+            gpu_selector_state,
+        ) = gpu_conserved_fields(
+            factor=factor,
+            normalized_values=normalization.values,
+            source_values=normalization.source.values,
+            matrix=matrix,
+            selector=selector,
+            n_max=normalization.n_max,
+            gpu_matrix=gpu_matrix,
+            gpu_selector=gpu_selector,
+        )
+    else:
+        coupling = _check.readonly_complex(factor @ selector.conj().T, "coupling")
+        normalized_reconstructed, selector_state = _selector_moment_chain(
+            matrix, selector, normalization.n_max
+        )
+        reconstructed = _check.readonly_complex(
+            factor @ normalized_reconstructed @ factor.conj().T,
+            "reconstructed moments",
+        )
+        normalized_residuals = np.linalg.norm(
+            normalized_reconstructed - normalization.values,
+            axis=(1, 2),
+        )
+        residuals = np.linalg.norm(
+            reconstructed - normalization.source.values,
+            axis=(1, 2),
+        )
+        selector_state = _check.readonly_complex(selector_state, "selector state")
     _check_conservation(
         residuals,
         thresholds,
@@ -172,7 +204,9 @@ def _conserved_fields(
         "reconstructed_moments": reconstructed,
         "moment_residuals": _check.readonly_real(residuals, "moment_residuals"),
         "_normalized_reconstructed": normalized_reconstructed,
-        "_selector_state": _check.readonly_complex(selector_state, "selector state"),
+        "_selector_state": selector_state,
+        "_gpu_matrix": gpu_matrix,
+        "_gpu_selector_state": gpu_selector_state,
     }
 
 
@@ -187,21 +221,19 @@ def _atomic_matrix_moments(
 ) -> ComplexArray:
     """Return the atomic moments ``sum_l u_l**n w_l w_l.H`` through ``n_max``."""
 
+    if gpu_realization_active(couplings.shape[1]):
+        return gpu_atomic_matrix_moments(nodes, couplings, n_max)
     nphysical = couplings.shape[0]
     result = np.empty(
         (n_max + 1, nphysical, nphysical),
         dtype=np.complex128,
     )
+    couplings_h = np.ascontiguousarray(couplings.conj().T)
     powers = np.ones(nodes.shape, dtype=np.complex128)
     for order in range(n_max + 1):
-        result[order] = np.einsum(
-            "pl,l,ql->pq",
-            couplings,
-            powers,
-            couplings.conj(),
-            optimize=True,
-        )
-        powers = powers * nodes
+        result[order] = (couplings * powers[None, :]) @ couplings_h
+        if order < n_max:
+            powers = powers * nodes
     return _check.readonly_complex(result, "atomic matrix moments")
 
 
@@ -233,6 +265,19 @@ def _unitary_eigendecomposition(
 
     dimension = matrix.shape[0]
 
+    if gpu_realization_active(dimension):
+        gpu_result = gpu_unitary_eigendecomposition(matrix, residual_threshold)
+        if gpu_result is not None:
+            return gpu_result
+        triangular, vectors = schur(matrix, output="complex")
+        diagonal = np.diag(triangular).copy()
+        return (
+            diagonal,
+            vectors,
+            matrix @ vectors,
+            float(np.linalg.norm(triangular - np.diag(diagonal), ord="fro")),
+        )
+
     def residual_of(
         vectors: ComplexArray,
         product: ComplexArray | None = None,
@@ -248,10 +293,7 @@ def _unitary_eigendecomposition(
     hermitian = matrix.conj().T
     hermitian += matrix
     hermitian *= 0.5
-    if use_gpu_eigh() and dimension >= 256:
-        _, vectors = gpu_eigh(hermitian)
-    else:
-        _, vectors = np.linalg.eigh(hermitian)
+    _, vectors = np.linalg.eigh(hermitian)
     del hermitian
     diagonal, product, residual = residual_of(vectors)
     if residual <= residual_threshold:
@@ -457,6 +499,22 @@ def _unit_circle_atoms(realization: UnitaryMomentRealization) -> dict[str, Any]:
             moment_residuals=_check.readonly_real(residuals, "moment_residuals"),
         )
 
+    thresholds = realization.physical_moment_acceptance_thresholds(
+        base_tolerance=limits.RELATIVE_TOLERANCE,
+        absolute_tolerance=limits.ABSOLUTE_TOLERANCE,
+    )
+    if gpu_realization_active(dimension):
+        gpu_atoms = gpu_unit_circle_atoms(
+            realization.matrix,
+            realization.coupling,
+            realization.conserved_order,
+            realization.normalization.source.values,
+            thresholds,
+            gpu_matrix=realization._gpu_matrix,
+        )
+        if gpu_atoms is not None:
+            return gpu_atoms
+
     matrix_scale = max(1.0, math.sqrt(dimension))
     schur_threshold = limits.ROUNDOFF_TOLERANCE * matrix_scale
     raw_nodes, eigenvectors, image, schur_residual = _unitary_eigendecomposition(
@@ -505,10 +563,6 @@ def _unit_circle_atoms(realization: UnitaryMomentRealization) -> dict[str, Any]:
     )
     target = realization.normalization.source.values
     moment_residuals = np.linalg.norm(reconstructed - target, axis=(1, 2))
-    thresholds = realization.physical_moment_acceptance_thresholds(
-        base_tolerance=limits.RELATIVE_TOLERANCE,
-        absolute_tolerance=limits.ABSOLUTE_TOLERANCE,
-    )
     failed = np.flatnonzero(moment_residuals > thresholds)
     if failed.size:
         failed_order = int(failed[0])

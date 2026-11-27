@@ -34,6 +34,11 @@ from ._helpers.base import (
     _support_compression,
     _unit_circle_atoms,
 )
+from ._helpers.gpu_realization import (
+    gpu_congruence_transform,
+    gpu_realization_active,
+    gpu_selector_moment_tail,
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -68,6 +73,8 @@ class UnitaryMomentRealization:
     # The contract check's normalized moments and chain state; later orders continue it.
     _normalized_reconstructed: ComplexArray | None = field(default=None, repr=False, compare=False)
     _selector_state: ComplexArray | None = field(default=None, repr=False, compare=False)
+    _gpu_matrix: Any = field(default=None, repr=False, compare=False)
+    _gpu_selector_state: Any = field(default=None, repr=False, compare=False)
 
     @staticmethod
     def normalize(moments: MatrixCayleyMoments | Any) -> NormalizedMatrixCayleyMoments:
@@ -141,7 +148,13 @@ class UnitaryMomentRealization:
         smaller than one square.
         """
 
-        return replace(self, matrix=None, _selector_state=None)
+        return replace(
+            self,
+            matrix=None,
+            _selector_state=None,
+            _gpu_matrix=None,
+            _gpu_selector_state=None,
+        )
 
     def require_matrix(self) -> ComplexArray:
         """Return the dense matrix, or refuse if it was released."""
@@ -196,8 +209,14 @@ class UnitaryMomentRealization:
         r"""Return the physical moments ``B U**n B.H`` through order ``n_max``."""
 
         factor = self.normalization.support_factor
+        normalized = self.normalized_matrix_moments(n_max)
+        if gpu_realization_active(self.dimension):
+            return _check.readonly_complex(
+                gpu_congruence_transform(factor, normalized),
+                "reconstructed moments",
+            )
         return _check.readonly_complex(
-            factor @ self.normalized_matrix_moments(n_max) @ factor.conj().T,
+            factor @ normalized @ factor.conj().T,
             "reconstructed moments",
         )
 
@@ -215,13 +234,24 @@ class UnitaryMomentRealization:
         computed = cached.shape[0] - 1
         if order <= computed:
             return cached[: order + 1]
-        tail, _ = _selector_moment_chain(
-            matrix,
-            self.selector,
-            order,
-            state=matrix @ self._selector_state,
-            first_order=computed + 1,
-        )
+        if gpu_realization_active(self.dimension):
+            tail = gpu_selector_moment_tail(
+                matrix,
+                self.selector,
+                self._selector_state,
+                computed + 1,
+                order,
+                gpu_matrix=self._gpu_matrix,
+                gpu_state=self._gpu_selector_state,
+            )
+        else:
+            tail, _ = _selector_moment_chain(
+                matrix,
+                self.selector,
+                order,
+                state=matrix @ self._selector_state,
+                first_order=computed + 1,
+            )
         return _check.readonly_complex(
             np.concatenate((cached, tail), axis=0),
             "normalized reconstructed moments",

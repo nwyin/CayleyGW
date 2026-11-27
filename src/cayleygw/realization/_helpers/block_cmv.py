@@ -14,6 +14,11 @@ from ..._helpers.tolerances import Tolerances
 from ..._helpers.validate import ComplexArray, _check
 from ...tools.records.realization import BlockSchurParameters, BlockSchurStep
 from .base import _canonical_terminal_unitary, _conserved_fields, _unitarity_residual
+from .gpu_realization import (
+    build_gpu_prefix_cache,
+    gpu_realization_active,
+    gpu_reclose_matrix,
+)
 
 if TYPE_CHECKING:
     from ...tools.records.realization import NormalizedMatrixCayleyMoments
@@ -194,6 +199,7 @@ class _AssemblyPrefix:
     in_left: bool
     left_residual_square: float
     right_residual_square: float
+    _gpu_cache: Any = field(default=None, repr=False, compare=False)
 
 
 def _block_diagonal_residual_square(
@@ -287,10 +293,11 @@ def _assemble_block_cmv(
 ) -> tuple[
     tuple[BlockSchurStep, ...],
     ComplexArray,
-    ComplexArray,
-    ComplexArray,
+    ComplexArray | None,
+    ComplexArray | None,
     ComplexArray,
     bool,
+    Any,
 ]:
     """Complete the choice sequence with the terminal block and assemble ``L M``.
 
@@ -332,6 +339,7 @@ def _assemble_block_cmv(
     total_dimension = int(sum(block_dimensions))
     offsets = np.cumsum([0, *block_dimensions])
     threshold = limits.ROUNDOFF_TOLERANCE * max(1.0, np.sqrt(total_dimension))
+    gpu_matrix: Any = None
     if prefix is None:
         left = np.eye(total_dimension, dtype=np.complex128)
         right = np.eye(total_dimension, dtype=np.complex128)
@@ -362,8 +370,11 @@ def _assemble_block_cmv(
             threshold,
             total_dimension,
         )
+        left_out: ComplexArray | None = _check.readonly_complex(left, "left_factor")
+        right_out: ComplexArray | None = _check.readonly_complex(right, "right_factor")
+        matrix_out = _check.readonly_complex(matrix, "matrix")
     else:
-        # Only the closure's block changes: overwrite it in a copy and redo its band.
+        # Only the closure's block changes: overwrite it and redo its band.
         terminal_step = complete[-1]
         start, stop = prefix.start, prefix.stop
         if terminal_step.rotation.shape != (stop - start, stop - start):
@@ -373,44 +384,66 @@ def _assemble_block_cmv(
                 f"actual={terminal_step.rotation.shape}",
                 kind="block-cmv",
             )
-        matrix = prefix.matrix.copy()
-        if prefix.in_left:
-            left = prefix.left.copy()
-            right = prefix.right
-            left[start:stop, start:stop] = terminal_step.rotation
-            matrix[start:stop, :] = terminal_step.rotation @ right[start:stop, :]
-        else:
-            left = prefix.left
-            right = prefix.right.copy()
-            right[start:stop, start:stop] = terminal_step.rotation
-            matrix[:, start:stop] = left[:, start:stop] @ terminal_step.rotation
-        # The moved factor's term is the cached fixed-block sum plus the closure's block.
         terminal_square = _block_diagonal_residual_square(
-            left if prefix.in_left else right,
-            ((start, stop),),
+            terminal_step.rotation,
+            ((0, stop - start),),
         )
-        left_square = prefix.left_residual_square
-        right_square = prefix.right_residual_square
-        if prefix.in_left:
-            left_square += terminal_square
+        left_square = prefix.left_residual_square + (terminal_square if prefix.in_left else 0.0)
+        right_square = prefix.right_residual_square + (0.0 if prefix.in_left else terminal_square)
+        bound = math.sqrt(max(left_square, 0.0)) + math.sqrt(max(right_square, 0.0))
+        if bound <= threshold:
+            if prefix._gpu_cache is not None and gpu_realization_active(total_dimension):
+                matrix_out, gpu_matrix = gpu_reclose_matrix(
+                    prefix._gpu_cache,
+                    terminal_step.rotation,
+                    start,
+                    stop,
+                    prefix.in_left,
+                )
+            else:
+                matrix = prefix.matrix.copy()
+                if prefix.in_left:
+                    matrix[start:stop, :] = terminal_step.rotation @ prefix.right[start:stop, :]
+                else:
+                    matrix[:, start:stop] = prefix.left[:, start:stop] @ terminal_step.rotation
+                if not np.all(np.isfinite(matrix)):
+                    raise RefusalError("matrix must contain finite values", kind="block-cmv")
+                matrix.setflags(write=False)
+                matrix_out = matrix
+            left_out = None
+            right_out = None
         else:
-            right_square += terminal_square
-        _certify_assembled_factors(
-            left,
-            right,
-            matrix,
-            left_square,
-            right_square,
-            threshold,
-            total_dimension,
-        )
+            matrix = prefix.matrix.copy()
+            if prefix.in_left:
+                left = prefix.left.copy()
+                right = prefix.right
+                left[start:stop, start:stop] = terminal_step.rotation
+                matrix[start:stop, :] = terminal_step.rotation @ right[start:stop, :]
+            else:
+                left = prefix.left
+                right = prefix.right.copy()
+                right[start:stop, start:stop] = terminal_step.rotation
+                matrix[:, start:stop] = left[:, start:stop] @ terminal_step.rotation
+            _certify_assembled_factors(
+                left,
+                right,
+                matrix,
+                left_square,
+                right_square,
+                threshold,
+                total_dimension,
+            )
+            left_out = _check.readonly_complex(left, "left_factor")
+            right_out = _check.readonly_complex(right, "right_factor")
+            matrix_out = _check.readonly_complex(matrix, "matrix")
     return (
         complete,
         _check.readonly_complex(terminal, "terminal_unitary"),
-        _check.readonly_complex(left, "left_factor"),
-        _check.readonly_complex(right, "right_factor"),
-        _check.readonly_complex(matrix, "matrix"),
+        left_out,
+        right_out,
+        matrix_out,
         terminal_from_moments,
+        gpu_matrix,
     )
 
 
@@ -420,6 +453,8 @@ def _assembly_prefix(
     left: ComplexArray,
     right: ComplexArray,
     matrix: ComplexArray,
+    rank: int,
+    gpu_matrix: Any | None = None,
 ) -> _AssemblyPrefix | None:
     """Return the terminal-independent part of an ``L M`` assembly, or ``None``.
 
@@ -441,6 +476,10 @@ def _assembly_prefix(
         begin = int(offsets[position])
         end = begin + step.rotation.shape[0]
         (fixed_left if position % 2 == 0 else fixed_right).append((begin, end))
+    gpu_cache: Any = None
+    if gpu_realization_active(matrix.shape[0]):
+        band = right[start:stop, :] if in_left else left[:, start:stop]
+        gpu_cache = build_gpu_prefix_cache(matrix, band, rank, gpu_matrix=gpu_matrix)
     return _AssemblyPrefix(
         left=_check.readonly_complex(left, "cached left_factor"),
         right=_check.readonly_complex(right, "cached right_factor"),
@@ -450,6 +489,7 @@ def _assembly_prefix(
         in_left=in_left,
         left_residual_square=_block_diagonal_residual_square(left, tuple(fixed_left)),
         right_residual_square=_block_diagonal_residual_square(right, tuple(fixed_right)),
+        _gpu_cache=gpu_cache,
     )
 
 
@@ -475,13 +515,17 @@ def _realize_block_cmv_from_prefix(
         right,
         matrix,
         terminal_from_moments,
+        gpu_matrix,
     ) = _assemble_block_cmv(parameters, terminal_unitary, tolerances, prefix)
     dimension = matrix.shape[0]
     selector = np.zeros((dimension, rank), dtype=np.complex128)
     selector[:rank] = np.eye(rank, dtype=np.complex128)
-    selector = _check.readonly_complex(selector, "selector")
+    selector.setflags(write=False)
     scales = np.linalg.norm(normalization.source.values, axis=(1, 2))
     normalized_scales = np.linalg.norm(normalization.values, axis=(1, 2))
+    gpu_selector = (
+        prefix._gpu_cache[2] if (prefix is not None and prefix._gpu_cache is not None) else None
+    )
     fields = _conserved_fields(
         normalization,
         matrix,
@@ -489,9 +533,20 @@ def _realize_block_cmv_from_prefix(
         limits.BLOCK_CMV_MOMENT_TOLERANCE * (1.0 + scales),
         limits.BLOCK_CMV_MOMENT_TOLERANCE * (1.0 + normalized_scales),
         "finite block-CMV realization",
+        gpu_matrix=gpu_matrix,
+        gpu_selector=gpu_selector,
     )
     if prefix is None:
-        prefix = _assembly_prefix(parameters, complete_steps, left, right, matrix)
+        assert left is not None and right is not None
+        prefix = _assembly_prefix(
+            parameters,
+            complete_steps,
+            left,
+            right,
+            matrix,
+            rank,
+            gpu_matrix=fields.get("_gpu_matrix"),
+        )
     return dict(
         normalization=normalization,
         terminal_unitary=terminal,
