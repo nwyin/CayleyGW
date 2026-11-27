@@ -30,6 +30,7 @@ from ._helpers.errors import ValidationError
 from ._helpers.gpu import Backend, gpu_eigh, gpu_eigh_context, resolve_backend
 from ._helpers.tolerances import DEFAULT_TOLERANCES, Tolerances
 from ._helpers.types import Sector
+from ._helpers.upfold.arrowhead import _frontier_ip_ea
 from ._helpers.upfold.hermitian import _validated_hermitian
 from ._helpers.upfold.reconstruction import _sector_reconstruction
 from ._helpers.upfold.sectors import _checked_settings, _log_settings, _realize_sectors
@@ -39,6 +40,7 @@ from .realization.base import RealizationAlgorithm
 from .realization.sector import SectorSelfEnergyRealization
 from .tools.logger import Stages, summarized
 from .tools.parallel import limited_native_threads, resolve_native_threads
+from .tools.records.spectrum import IPEAResult
 from .tools.records.upfold import (
     DysonProblem,
     DysonSpectrum,
@@ -302,6 +304,50 @@ class UpfoldedDysonHamiltonian(DysonProblem):
             energies.setflags(write=False)
             eigenvectors.setflags(write=False)
             return DysonSpectrum(energies=energies, eigenvectors=eigenvectors, problem=self)
+
+    def frontier_ip_ea(
+        self,
+        *,
+        n_ip: int = 3,
+        n_ea: int = 3,
+        chemical_potential: float | None = None,
+        minimum_weight: float = 1.0e-1,
+        backend: Backend = "cpu",
+        verbose: int = 1,
+    ) -> IPEAResult:
+        """Compute frontier IP and EA poles using a matrix-free arrowhead eigensolver.
+
+        Uses the Schur-complement shift-invert operator around the chemical potential
+        without materializing the full upfolded Hamiltonian matrix.
+
+        Args:
+            n_ip: Maximum number of ionization potentials to return.
+            n_ea: Maximum number of electron affinities to return.
+            chemical_potential: Energy in Hartree between removal and addition poles;
+                defaults to the shared Cayley-map center of the sectors.
+            minimum_weight: Minimum physical spectral weight required for a pole.
+            backend: Execution backend (``"cpu"``, ``"gpu"``, or ``"auto"``).
+            verbose: ``0`` warnings only, ``1`` stage logs, ``2`` adds progress counts.
+
+        Returns:
+            Frontier ionization potentials and electron affinities with their poles and weights.
+
+        Raises:
+            ValidationError: If an argument is invalid or no chemical potential is available.
+        """
+
+        stages = Stages(_check.nonnegative_integer(verbose, "verbose"), LOGGER)
+        return _frontier_ip_ea(
+            self,
+            n_ip=n_ip,
+            n_ea=n_ea,
+            chemical_potential=chemical_potential,
+            minimum_weight=minimum_weight,
+            backend=backend,
+            stages=stages,
+            threads=self.native_threads,
+            limited_threads_ctx=limited_native_threads,
+        )
 
     def reconstruction_test(
         self,

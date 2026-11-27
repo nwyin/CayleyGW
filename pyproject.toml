@@ -94,6 +94,7 @@ ignore = [
 "src/cayleygw/_helpers/gpu.py" = ["PLC0415"]
 "src/cayleygw/_helpers/pyscf.py" = ["PLC0415"]
 "src/cayleygw/_helpers/tools/logfile.py" = ["PLC0415"]
+"src/cayleygw/_helpers/upfold/arrowhead.py" = ["PLC0415"]
 "src/cayleygw/realization/_helpers/gpu_realization.py" = ["PLC0415"]
 "src/cayleygw/tools/spectrum.py" = ["PLC0415"]
 # Process-wide thread-limit state.

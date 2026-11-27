@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from ._helpers.errors import ValidationError
 from ._helpers.gpu import Backend, Precision
 from ._helpers.tolerances import DEFAULT_TOLERANCES, Tolerances
 from ._helpers.types import Screening
@@ -93,6 +94,7 @@ class CayleyGW:
         tolerances: Tolerances = DEFAULT_TOLERANCES,
         n_ip: int = 3,
         n_ea: int = 3,
+        diagonalize_method: Literal["dense", "arrowhead"] = "dense",
     ) -> IPEAResult:
         """Run the calculation at one conserved order.
 
@@ -105,6 +107,8 @@ class CayleyGW:
                 to try.
             n_ip: Ionization potentials to return.
             n_ea: Electron affinities to return.
+            diagonalize_method: ``"dense"`` for full matrix diagonalization, or
+                ``"arrowhead"`` for the matrix-free Schur-complement shift-invert solver.
 
         Returns:
             The first ``n_ip`` ionization potentials and ``n_ea`` electron
@@ -115,6 +119,11 @@ class CayleyGW:
             RefusalError: If a sector cannot be realized within ``tolerances``.
         """
 
+        if diagonalize_method not in ("dense", "arrowhead"):
+            raise ValidationError(
+                "diagonalize_method must be 'dense' or 'arrowhead'; "
+                f"got {diagonalize_method!r}"
+            )
         order = _check.nonnegative_integer(n_conserved, "n_conserved")
         if self.moments is None or self.moments.n_conserved < order:
             self.moments = build_cayley_moments(
@@ -132,6 +141,15 @@ class CayleyGW:
             backend=self.backend,
             verbose=self.verbose,
         )
+        if diagonalize_method == "arrowhead":
+            self.spectrum = None
+            self.result = self.hamiltonian.frontier_ip_ea(
+                n_ip=n_ip,
+                n_ea=n_ea,
+                backend=self.backend,
+                verbose=self.verbose,
+            )
+            return self.result
         self.spectrum = diagonalize_upfolded(
             self.hamiltonian,
             backend=self.backend,
