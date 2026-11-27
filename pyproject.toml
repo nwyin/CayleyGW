@@ -90,6 +90,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # Imports deferred on purpose: optional matplotlib, a lazy probe, an import cycle.
+"src/cayleygw/_helpers/contour/gpu_contraction.py" = ["PLC0415"]
+"src/cayleygw/_helpers/gpu.py" = ["PLC0415"]
 "src/cayleygw/_helpers/pyscf.py" = ["PLC0415"]
 "src/cayleygw/_helpers/tools/logfile.py" = ["PLC0415"]
 "src/cayleygw/tools/spectrum.py" = ["PLC0415"]

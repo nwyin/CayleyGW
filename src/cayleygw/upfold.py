@@ -27,6 +27,7 @@ from typing import Any, Literal, TypeAlias
 import numpy as np
 
 from ._helpers.errors import ValidationError
+from ._helpers.gpu import Backend, gpu_eigh, gpu_eigh_context, resolve_backend
 from ._helpers.tolerances import DEFAULT_TOLERANCES, Tolerances
 from ._helpers.types import Sector
 from ._helpers.upfold.hermitian import _validated_hermitian
@@ -210,6 +211,7 @@ class UpfoldedDysonHamiltonian(DysonProblem):
         native_threads: int | Literal["auto"] = "auto",
         realization: RealizationAlgorithm = "auto",
         tolerances: Tolerances = DEFAULT_TOLERANCES,
+        backend: Backend = "cpu",
         verbose: int = 1,
     ) -> UpfoldedDysonHamiltonian:
         """Realize the moments and assemble the Hamiltonian.
@@ -244,15 +246,17 @@ class UpfoldedDysonHamiltonian(DysonProblem):
                 settings.n_max + 1,
                 settings.n_conserved,
             )
-        realized = _realize_sectors(
-            SectorSelfEnergyRealization.realize,
-            moments,
-            settings,
-            realization=realization,
-            n_workers=n_workers,
-            verbose=verbose,
-            stages=stages,
-        )
+        use_gpu = resolve_backend(backend) == "gpu"
+        with gpu_eigh_context(use_gpu):
+            realized = _realize_sectors(
+                SectorSelfEnergyRealization.realize,
+                moments,
+                settings,
+                realization=realization,
+                n_workers=n_workers,
+                verbose=verbose,
+                stages=stages,
+            )
 
         assembly_context = stages.stage("upfolded assembly")
         with assembly_context:
@@ -274,20 +278,25 @@ class UpfoldedDysonHamiltonian(DysonProblem):
     def diagonalize(
         self,
         *,
+        backend: Backend = "cpu",
         verbose: int = 1,
         native_threads: int | Literal["auto"] | None = None,
     ) -> DysonSpectrum:
         """Diagonalize this Hamiltonian into its spectrum; see :func:`diagonalize_upfolded`."""
 
         stages = Stages(_check.nonnegative_integer(verbose, "verbose"), LOGGER)
+        selected_backend = resolve_backend(backend)
         threads = (
             self.native_threads
             if native_threads is None
             else resolve_native_threads(native_threads)
         )
         with stages.stage("upfolded diagonalization", dimension=self.dimension):
-            with nullcontext() if threads is None else limited_native_threads(threads):
-                energies, eigenvectors = np.linalg.eigh(self.matrix)
+            if selected_backend == "gpu":
+                energies, eigenvectors = gpu_eigh(self.matrix)
+            else:
+                with nullcontext() if threads is None else limited_native_threads(threads):
+                    energies, eigenvectors = np.linalg.eigh(self.matrix)
             # Sealed so the spectrum shares them instead of copying the eigenvectors.
             energies = np.ascontiguousarray(energies, dtype=np.float64)
             energies.setflags(write=False)
@@ -336,6 +345,7 @@ def build_upfolded_hamiltonian(
     native_threads: int | Literal["auto"] = "auto",
     realization: RealizationAlgorithm = "auto",
     tolerances: Tolerances = DEFAULT_TOLERANCES,
+    backend: Backend = "cpu",
     verbose: int = 1,
 ) -> UpfoldedDysonHamiltonian:
     """Realize the Cayley moments of both sectors and assemble the upfolded Hamiltonian.
@@ -382,6 +392,7 @@ def build_upfolded_hamiltonian(
         native_threads=native_threads,
         realization=realization,
         tolerances=tolerances,
+        backend=backend,
         verbose=verbose,
     )
 
@@ -389,6 +400,7 @@ def build_upfolded_hamiltonian(
 def diagonalize_upfolded(
     hamiltonian: UpfoldedDysonHamiltonian,
     *,
+    backend: Backend = "cpu",
     verbose: int = 1,
     native_threads: int | Literal["auto"] | None = None,
 ) -> DysonSpectrum:
@@ -415,7 +427,9 @@ def diagonalize_upfolded(
 
     if not isinstance(hamiltonian, UpfoldedDysonHamiltonian):
         raise ValidationError("hamiltonian must be an UpfoldedDysonHamiltonian")
-    return hamiltonian.diagonalize(verbose=verbose, native_threads=native_threads)
+    return hamiltonian.diagonalize(
+        backend=backend, verbose=verbose, native_threads=native_threads
+    )
 
 
 def reconstruction_test(

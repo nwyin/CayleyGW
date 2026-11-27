@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ._helpers.cayley import CayleyMap
+from ._helpers.gpu import Backend, Precision, resolve_backend, resolve_precision
 from ._helpers.moments.build import _checked_options, _log_options
 from ._helpers.moments.ladder import _automatic_n_q_moments
 from ._helpers.pyscf import RestrictedPySCFAdapter
@@ -114,6 +115,8 @@ class G0W0CayleyMoments:
         n_workers: int = 1,
         native_threads: int | Literal["auto"] = "auto",
         screening: Screening | Literal["rpa", "tda"] = Screening.RPA,
+        backend: Backend = "cpu",
+        precision: Precision = "fp64",
         verbose: int = 1,
     ) -> G0W0CayleyMoments:
         """Build the moments; arguments and result as for :func:`build_cayley_moments`."""
@@ -128,6 +131,8 @@ class G0W0CayleyMoments:
             contour_orbital_block_size=contour_orbital_block_size,
             screening=screening,
         )
+        selected_backend = resolve_backend(backend)
+        selected_precision = resolve_precision(precision)
         native_threads = resolve_native_threads(native_threads, n_workers)
         stages = Stages(options.verbose, LOGGER)
         with stages.stage("reference preparation"):
@@ -151,6 +156,7 @@ class G0W0CayleyMoments:
             adapter,
             screening=options.screening,
             spectral_bound_strategy=spectral_bound,
+            backend=selected_backend,
             verbose=verbose,
             native_threads=native_threads,
         )
@@ -177,6 +183,8 @@ class G0W0CayleyMoments:
                 orbital_block_size=options.orbital_block_size,
                 n_workers=n_workers,
                 native_threads=native_threads,
+                backend=selected_backend,
+                precision=selected_precision,
                 verbose=verbose,
             )
 
@@ -223,6 +231,8 @@ def build_cayley_moments(
     n_workers: int = 1,
     native_threads: int | Literal["auto"] = "auto",
     screening: Screening | Literal["rpa", "tda"] = Screening.RPA,
+    backend: Backend = "cpu",
+    precision: Precision = "fp64",
     verbose: int = 1,
 ) -> G0W0CayleyMoments:
     r"""Build the hole and particle Cayley moments by contour quadrature.
@@ -282,6 +292,8 @@ def build_cayley_moments(
         n_workers=n_workers,
         native_threads=native_threads,
         screening=screening,
+        backend=backend,
+        precision=precision,
         verbose=verbose,
     )
 

@@ -19,6 +19,7 @@ from pyscf import ao2mo, lib, scf
 
 from . import tolerances as limits
 from .errors import ValidationError
+from .gpu import Backend, gpu_ao2mo_df, resolve_backend, to_numpy
 from .validate import FloatArray, IntArray, _check
 
 LOGGER = logging.getLogger(__name__)
@@ -109,9 +110,9 @@ class RestrictedPySCFAdapter:
         if not bool(getattr(mean_field, "converged", False)):
             raise ValidationError("the PySCF mean-field calculation is not converged")
 
-        coefficients = np.asarray(mean_field.mo_coeff, dtype=np.float64)
-        energies = np.asarray(mean_field.mo_energy, dtype=np.float64)
-        occupations = np.asarray(mean_field.mo_occ, dtype=np.float64)
+        coefficients = to_numpy(mean_field.mo_coeff, dtype=np.float64)
+        energies = to_numpy(mean_field.mo_energy, dtype=np.float64)
+        occupations = to_numpy(mean_field.mo_occ, dtype=np.float64)
         nmo = coefficients.shape[1]
         occupied_mask = np.isclose(
             occupations,
@@ -171,6 +172,7 @@ class RestrictedPySCFAdapter:
         self,
         *,
         native_threads: int | None = None,
+        backend: Backend = "cpu",
         verbose: int = 0,
     ) -> FloatArray:
         r"""Build the density-fitted three-index factors in the active MOs.
@@ -206,23 +208,26 @@ class RestrictedPySCFAdapter:
             if getattr(df_object, "_cderi", None) is None:
                 with stages.stage("three-centre integrals"):
                     df_object.build()
-            naux = int(df_object.get_naoaux())
-            factor_store = np.empty((naux, nmo, nmo), dtype=np.float64)
-            offset = 0
-            with stages.stage("AO-to-MO transform", n_aux=naux, n_mo=nmo):
-                for packed_block in df_object.loop():
-                    ao_block = lib.unpack_tril(np.asarray(packed_block))
-                    stop = offset + int(ao_block.shape[0])
-                    factor_store[offset:stop] = np.einsum(
-                        "Puv,up,vq->Ppq",
-                        ao_block,
-                        coefficients,
-                        coefficients,
-                        optimize=True,
-                    )
-                    offset = stop
-                    # Counted in auxiliary functions: PySCF sizes its blocks by memory.
-                    stages.progress("AO-to-MO transform", offset, naux)
+            if resolve_backend(backend) == "gpu":
+                factor_store = gpu_ao2mo_df(df_object, coefficients, nmo, stages)
+            else:
+                naux = int(df_object.get_naoaux())
+                factor_store = np.empty((naux, nmo, nmo), dtype=np.float64)
+                offset = 0
+                with stages.stage("AO-to-MO transform", n_aux=naux, n_mo=nmo):
+                    for packed_block in df_object.loop():
+                        ao_block = lib.unpack_tril(to_numpy(packed_block))
+                        stop = offset + int(ao_block.shape[0])
+                        factor_store[offset:stop] = np.einsum(
+                            "Puv,up,vq->Ppq",
+                            ao_block,
+                            coefficients,
+                            coefficients,
+                            optimize=True,
+                        )
+                        offset = stop
+                        # Counted in auxiliary functions: PySCF sizes its blocks by memory.
+                        stages.progress("AO-to-MO transform", offset, naux)
         factor_store.setflags(write=False)
         return factor_store
 
@@ -263,10 +268,14 @@ class RestrictedPySCFAdapter:
             nactive = int(coefficients.shape[1])
             return _sealed(np.zeros((nactive, nactive)))
         density = mean_field.make_rdm1(mean_field.mo_coeff, mean_field.mo_occ)
-        mean_field_potential = mean_field.get_veff(mean_field.mol, density) - mean_field.get_j(
-            mean_field.mol, density
+        mean_field_potential = to_numpy(
+            mean_field.get_veff(mean_field.mol, density) - mean_field.get_j(mean_field.mol, density),
+            dtype=np.float64,
         )
-        exact_exchange = -0.5 * mean_field.get_k(mean_field.mol, density)
+        exact_exchange = -0.5 * to_numpy(
+            mean_field.get_k(mean_field.mol, density),
+            dtype=np.float64,
+        )
         correction = coefficients.T @ (exact_exchange - mean_field_potential) @ coefficients
         correction = np.asarray(correction, dtype=np.float64)
         return _sealed(0.5 * (correction + correction.T))

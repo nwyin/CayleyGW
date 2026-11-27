@@ -17,6 +17,7 @@ from scipy.linalg import lu_factor, lu_solve
 
 from ._helpers import tolerances as limits
 from ._helpers.errors import ValidationError
+from ._helpers.gpu import Backend
 from ._helpers.pyscf import RestrictedMolecularReference, RestrictedPySCFAdapter
 from ._helpers.screening.resolvent import (
     _largest_squared_singular_value,
@@ -117,6 +118,7 @@ class ProjectedRPAResolvent:
         *,
         screening: Screening = Screening.RPA,
         spectral_bound_strategy: Literal["frobenius", "spectral"] = "spectral",
+        backend: Backend = "cpu",
         verbose: int = 0,
         native_threads: int | None = None,
     ) -> Self:
@@ -156,6 +158,7 @@ class ProjectedRPAResolvent:
             if density_fitted:
                 factors = adapter.build_density_fitted_integrals(
                     native_threads=native_threads,
+                    backend=backend,
                     verbose=verbose,
                 )
             else:

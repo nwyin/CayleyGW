@@ -14,6 +14,7 @@ from scipy.linalg import get_blas_funcs, schur
 
 from ..._helpers import tolerances as limits
 from ..._helpers.errors import RefusalError, ValidationError
+from ..._helpers.gpu import gpu_eigh, use_gpu_eigh
 from ..._helpers.validate import ComplexArray, FloatArray, _check
 
 if TYPE_CHECKING:
@@ -247,7 +248,10 @@ def _unitary_eigendecomposition(
     hermitian = matrix.conj().T
     hermitian += matrix
     hermitian *= 0.5
-    _, vectors = np.linalg.eigh(hermitian)
+    if use_gpu_eigh() and dimension >= 256:
+        _, vectors = gpu_eigh(hermitian)
+    else:
+        _, vectors = np.linalg.eigh(hermitian)
     del hermitian
     diagonal, product, residual = residual_of(vectors)
     if residual <= residual_threshold:

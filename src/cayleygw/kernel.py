@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from ._helpers.gpu import Backend, Precision
 from ._helpers.tolerances import DEFAULT_TOLERANCES, Tolerances
 from ._helpers.types import Screening
 from ._helpers.validate import _check
@@ -56,6 +57,8 @@ class CayleyGW:
         n_workers: int = 1,
         native_threads: int | Literal["auto"] = "auto",
         contour_orbital_block_size: int = 1,
+        backend: Backend = "cpu",
+        precision: Precision = "fp64",
         verbose: int = 1,
     ) -> None:
         self.mean_field = mean_field
@@ -69,7 +72,11 @@ class CayleyGW:
             n_workers=n_workers,
             native_threads=native_threads,
             contour_orbital_block_size=contour_orbital_block_size,
+            backend=backend,
+            precision=precision,
         )
+        self.backend: Backend = backend
+        self.precision: Precision = precision
         self.verbose = verbose
         self.moments: G0W0CayleyMoments | None = None
         self.hamiltonian: UpfoldedDysonHamiltonian | None = None
@@ -122,9 +129,14 @@ class CayleyGW:
             tolerances=tolerances,
             n_workers=self.moment_options["n_workers"],
             native_threads=self.moment_options["native_threads"],
+            backend=self.backend,
             verbose=self.verbose,
         )
-        self.spectrum = diagonalize_upfolded(self.hamiltonian, verbose=self.verbose)
+        self.spectrum = diagonalize_upfolded(
+            self.hamiltonian,
+            backend=self.backend,
+            verbose=self.verbose,
+        )
         self.result = extract_ip_ea(self.spectrum, n_ip=n_ip, n_ea=n_ea, verbose=self.verbose)
         return self.result
 

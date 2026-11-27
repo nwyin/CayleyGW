@@ -24,12 +24,14 @@ import numpy as np
 
 from ._helpers.cayley import CayleyMap
 from ._helpers.contour.contraction import _contract_moments, _sample_nodes
+from ._helpers.contour.gpu_contraction import gpu_contour_moments
 from ._helpers.contour.quadrature import (
     _equioscillation_sigma_min,
     _kernel_pole_orbitals,
     _validate_enclosure,
 )
 from ._helpers.errors import ValidationError
+from ._helpers.gpu import Backend, Precision, resolve_backend, resolve_precision
 from ._helpers.types import Sector
 from ._helpers.validate import ComplexArray, FloatArray, _check
 from .screening import ProjectedRPAResolvent
@@ -251,6 +253,8 @@ class EllipseContour:
         orbital_block_size: int = 1,
         n_workers: int = 1,
         native_threads: int = 1,
+        backend: Backend = "cpu",
+        precision: Precision = "fp64",
         verbose: int = 0,
     ) -> dict[Sector, ContourSectorMoments]:
         """Integrate both sectors' moments through order ``n_max`` on this contour.
@@ -300,20 +304,38 @@ class EllipseContour:
             self.midpoint_rule(n_points) if rule == "midpoint" else self.trapezoid_rule(n_points)
         )
         stages = Stages(verbose, LOGGER)
-        projected_working = _sample_nodes(resolvent, nodes, stages, workers, native, int(n_points))
-        totals_by_sector = _contract_moments(
-            resolvent,
-            mapping,
-            internal,
-            nodes,
-            weights,
-            projected_working,
-            order,
-            block_size,
-            stages,
-            workers,
-            native,
-        )
+        selected_backend = resolve_backend(backend)
+        selected_precision = resolve_precision(precision)
+        if selected_backend == "gpu":
+            totals_by_sector = gpu_contour_moments(
+                resolvent,
+                mapping,
+                internal,
+                nodes,
+                weights,
+                order,
+                block_size,
+                stages,
+                int(n_points),
+                precision=selected_precision,
+            )
+        else:
+            projected_working = _sample_nodes(
+                resolvent, nodes, stages, workers, native, int(n_points)
+            )
+            totals_by_sector = _contract_moments(
+                resolvent,
+                mapping,
+                internal,
+                nodes,
+                weights,
+                projected_working,
+                order,
+                block_size,
+                stages,
+                workers,
+                native,
+            )
         results: dict[Sector, ContourSectorMoments] = {}
         for sector in Sector:
             total = totals_by_sector[sector]
