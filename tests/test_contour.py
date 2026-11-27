@@ -22,6 +22,7 @@ from cayleygw import (
 from cayleygw import contour as contour_module
 from cayleygw._helpers.cayley import CayleyMap
 from cayleygw._helpers.contour import contraction as contraction_module
+from cayleygw._helpers.contour import gpu_contraction as gpu_contraction_module
 from cayleygw._helpers.pyscf import RestrictedPySCFAdapter
 from cayleygw.contour import EllipseContour
 from cayleygw.screening import ProjectedRPAResolvent
@@ -776,3 +777,76 @@ def test_the_axis_guard_applies_to_rpa_and_not_to_the_tda(h2_rks_hf) -> None:
         contour_module._validate_enclosure(resolvent, crossing)
         moments = crossing.moments(resolvent, mapping, 2, 32)
         assert all(np.all(np.isfinite(moments[s].moments)) for s in Sector)
+
+
+def test_gpu_upper_triangle_pack_unpack_and_streaming_parity() -> None:
+    """Packed upper-triangle contraction + chunked streaming matches full matrix contraction."""
+
+    rng = np.random.default_rng(7)
+    local_nodes, naux, bsz, orders = 5, 6, 3, 4
+    raw = rng.normal(size=(local_nodes, naux, naux)) + 1j * rng.normal(
+        size=(local_nodes, naux, naux)
+    )
+    sym_full = 0.5 * (raw + np.swapaxes(raw, -1, -2))
+    tri_r, tri_c = np.triu_indices(naux)
+    tri_r = tri_r.astype(np.int32)
+    tri_c = tri_c.astype(np.int32)
+    packed = gpu_contraction_module._pack_symmetrized_upper(raw, tri_r, tri_c)
+    assert packed.shape == (local_nodes, naux * (naux + 1) // 2)
+
+    power_rows = bsz * orders
+    stacked_p = rng.normal(size=(2 * power_rows, local_nodes)) + 1j * rng.normal(
+        size=(2 * power_rows, local_nodes)
+    )
+    full_flat = stacked_p @ sym_full.reshape(local_nodes, naux * naux)
+    expected = (full_flat[:power_rows] + full_flat[power_rows:].conj()).reshape(
+        bsz, orders, naux, naux
+    )
+
+    chunk_tri = np.zeros((2 * power_rows, packed.shape[1]), dtype=np.complex128)
+    for n0 in range(0, local_nodes, 2):
+        n1 = min(n0 + 2, local_nodes)
+        chunk_tri += stacked_p[:, n0:n1] @ packed[n0:n1]
+    aux_tri = (chunk_tri[:power_rows] + chunk_tri[power_rows:].conj()).reshape(
+        bsz, orders, packed.shape[1]
+    )
+
+    unpacked = np.empty((orders, naux, naux), dtype=np.complex128)
+    for loc_i in range(bsz):
+        gpu_contraction_module._unpack_upper_triangle(aux_tri[loc_i], tri_r, tri_c, unpacked)
+        np.testing.assert_allclose(unpacked, expected[loc_i], atol=1.0e-13, rtol=0.0)
+
+
+def test_gpu_three_tier_storage_selection_and_memmap_cleanup(tmp_path, monkeypatch) -> None:
+    """Three-tier selector picks VRAM -> host RAM -> memmap and always removes temp files."""
+
+    import contextlib
+    from pathlib import Path
+
+    assert gpu_contraction_module._select_storage_tier(54, 100, 1000) == "vram"
+    assert gpu_contraction_module._select_storage_tier(55, 100, 1000) == "host_ram"
+    assert gpu_contraction_module._select_storage_tier(499, 100, 1000) == "host_ram"
+    assert gpu_contraction_module._select_storage_tier(500, 100, 1000) == "memmap"
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    with contextlib.ExitStack() as stack:
+        host_arr = gpu_contraction_module._allocate_projected_tri(4, 10, "host_ram", stack)
+        assert isinstance(host_arr, np.ndarray) and not isinstance(host_arr, np.memmap)
+        assert host_arr.shape == (4, 10)
+
+    created_paths: list[Path] = []
+    with pytest.raises(RuntimeError, match="boom"):
+        with contextlib.ExitStack() as stack:
+            mm_arr = gpu_contraction_module._allocate_projected_tri(4, 10, "memmap", stack)
+            assert isinstance(mm_arr, np.memmap)
+            created_paths.append(Path(mm_arr.filename))
+            assert created_paths[0].exists()
+            mm_arr[:] = 1.5 - 0.5j
+            mm_arr.flush()
+            mmap_obj = getattr(mm_arr, "_mmap", None)
+            if mmap_obj is not None:
+                mmap_obj.close()
+            del mm_arr
+            raise RuntimeError("boom")
+    assert not created_paths[0].exists()
+    assert not created_paths[0].parent.exists()
