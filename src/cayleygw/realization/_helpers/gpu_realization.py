@@ -7,6 +7,7 @@ incur zero import overhead and require no GPU dependencies.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -14,10 +15,25 @@ from scipy.linalg import schur
 
 from ..._helpers import tolerances as limits
 from ..._helpers.errors import RefusalError
-from ..._helpers.gpu import use_gpu_eigh
+from ..._helpers.gpu import to_numpy, use_gpu_eigh
 from ..._helpers.validate import ComplexArray, FloatArray, _check
 
 GPU_REALIZATION_MIN_DIM = 256
+
+
+@dataclass(frozen=True, slots=True)
+class _GpuPrefixCache:
+    """Device arrays and constant sector couplings shared across closure candidates."""
+
+    matrix_gpu: Any
+    band_gpu: Any
+    selector_gpu: Any
+    factor_gpu: Any
+    factor_h_gpu: Any
+    norm_target_gpu: Any
+    target_gpu: Any
+    coupling_gpu: Any
+    coupling: ComplexArray
 
 
 def gpu_realization_active(dimension: int) -> bool:
@@ -38,43 +54,87 @@ def _seal_from_device(array_gpu: Any, name: str) -> np.ndarray:
     return host
 
 
+def download_device_array(array_gpu: Any) -> np.ndarray:
+    """Copy a CuPy or NumPy array to a read-only host ``complex128`` array."""
+
+    host = np.ascontiguousarray(to_numpy(array_gpu), dtype=np.complex128)
+    host.setflags(write=False)
+    return host
+
+
 def build_gpu_prefix_cache(
     matrix: ComplexArray,
     band: ComplexArray,
     rank: int,
+    factor: ComplexArray,
+    normalized_values: ComplexArray,
+    source_values: ComplexArray,
     *,
     gpu_matrix: Any | None = None,
-) -> tuple[Any, Any, Any]:
-    """Cache the prefix matrix, closure band slice, and selector on GPU."""
+) -> _GpuPrefixCache:
+    """Cache the prefix matrix, closure band, selector, and sector constants on GPU."""
 
     import cupy as cp  # noqa: PLC0415
 
-    matrix_gpu = gpu_matrix if gpu_matrix is not None else cp.asarray(matrix, dtype=cp.complex128)
+    matrix_gpu = (
+        gpu_matrix if gpu_matrix is not None else cp.asarray(matrix, dtype=cp.complex128)
+    )
     band_gpu = cp.asarray(band, dtype=cp.complex128)
     selector_gpu = cp.zeros((matrix.shape[0], rank), dtype=cp.complex128)
     selector_gpu[:rank] = cp.eye(rank, dtype=cp.complex128)
-    return matrix_gpu, band_gpu, selector_gpu
+    factor_gpu = cp.asarray(factor, dtype=cp.complex128)
+    factor_h_gpu = cp.ascontiguousarray(factor_gpu.conj().T)
+    norm_target_gpu = cp.asarray(normalized_values, dtype=cp.complex128)
+    target_gpu = cp.asarray(source_values, dtype=cp.complex128)
+    coupling_gpu = cp.matmul(factor_gpu, selector_gpu.conj().T)
+    coupling = _seal_from_device(coupling_gpu, "coupling")
+    return _GpuPrefixCache(
+        matrix_gpu=matrix_gpu,
+        band_gpu=band_gpu,
+        selector_gpu=selector_gpu,
+        factor_gpu=factor_gpu,
+        factor_h_gpu=factor_h_gpu,
+        norm_target_gpu=norm_target_gpu,
+        target_gpu=target_gpu,
+        coupling_gpu=coupling_gpu,
+        coupling=coupling,
+    )
 
 
 def gpu_reclose_matrix(
-    gpu_cache: tuple[Any, Any, Any],
+    gpu_cache: _GpuPrefixCache,
     rotation: ComplexArray,
     start: int,
     stop: int,
     in_left: bool,
-) -> tuple[ComplexArray, Any]:
+    *,
+    rotation_scalar: complex | None = None,
+    download_matrix: bool = True,
+) -> tuple[ComplexArray | None, Any]:
     """Update the closure band of the cached prefix matrix on GPU."""
 
     import cupy as cp  # noqa: PLC0415
 
-    prefix_matrix_gpu, band_gpu, _ = gpu_cache
-    matrix_gpu = prefix_matrix_gpu.copy()
-    rotation_gpu = cp.asarray(rotation, dtype=cp.complex128)
-    if in_left:
-        matrix_gpu[start:stop, :] = cp.matmul(rotation_gpu, band_gpu)
+    matrix_gpu = gpu_cache.matrix_gpu.copy()
+    if rotation_scalar is not None:
+        band_update = rotation_scalar * gpu_cache.band_gpu
     else:
-        matrix_gpu[:, start:stop] = cp.matmul(band_gpu, rotation_gpu)
-    del rotation_gpu
+        rotation_gpu = cp.asarray(rotation, dtype=cp.complex128)
+        band_update = (
+            cp.matmul(rotation_gpu, gpu_cache.band_gpu)
+            if in_left
+            else cp.matmul(gpu_cache.band_gpu, rotation_gpu)
+        )
+        del rotation_gpu
+    if in_left:
+        matrix_gpu[start:stop, :] = band_update
+    else:
+        matrix_gpu[:, start:stop] = band_update
+    del band_update
+    if not download_matrix:
+        if not bool(cp.all(cp.isfinite(matrix_gpu))):
+            raise RefusalError("matrix must contain finite values", kind="block-cmv")
+        return None, matrix_gpu
     matrix = _seal_from_device(matrix_gpu, "matrix")
     return matrix, matrix_gpu
 
@@ -104,21 +164,24 @@ def _gpu_selector_moment_chain_device(
 
 
 def gpu_selector_moment_tail(
-    matrix: ComplexArray,
+    matrix: ComplexArray | None,
     selector: ComplexArray,
-    state: ComplexArray,
+    state: ComplexArray | None,
     first_order: int,
     n_max: int,
     *,
     gpu_matrix: Any | None = None,
     gpu_state: Any | None = None,
+    gpu_selector: Any | None = None,
 ) -> ComplexArray:
     """Continue ``E.H @ U**n @ E`` from ``matrix @ state`` on GPU."""
 
     import cupy as cp  # noqa: PLC0415
 
     u_gpu = gpu_matrix if gpu_matrix is not None else cp.asarray(matrix, dtype=cp.complex128)
-    e_gpu = cp.asarray(selector, dtype=cp.complex128)
+    e_gpu = (
+        gpu_selector if gpu_selector is not None else cp.asarray(selector, dtype=cp.complex128)
+    )
     prev_gpu = gpu_state if gpu_state is not None else cp.asarray(state, dtype=cp.complex128)
     start_gpu = cp.matmul(u_gpu, prev_gpu)
     tail_gpu, end_gpu = _gpu_selector_moment_chain_device(
@@ -129,12 +192,68 @@ def gpu_selector_moment_tail(
         first_order=first_order,
     )
     tail = cp.asnumpy(tail_gpu)
-    del e_gpu, start_gpu, tail_gpu, end_gpu
+    del start_gpu, tail_gpu, end_gpu
+    if gpu_selector is None:
+        del e_gpu
     if gpu_matrix is None:
         del u_gpu
     if gpu_state is None:
         del prev_gpu
     return tail
+
+
+def gpu_matrix_moments_from_device(
+    gpu_matrix: Any,
+    gpu_norm_cached: Any,
+    gpu_state: Any,
+    selector: ComplexArray,
+    factor: ComplexArray,
+    n_max: int,
+    *,
+    gpu_cache: _GpuPrefixCache | None = None,
+) -> ComplexArray:
+    """Evaluate physical moments ``B U**n B.H`` directly from device realization state."""
+
+    import cupy as cp  # noqa: PLC0415
+
+    computed = int(gpu_norm_cached.shape[0]) - 1
+    e_gpu = (
+        gpu_cache.selector_gpu
+        if gpu_cache is not None
+        else cp.asarray(selector, dtype=cp.complex128)
+    )
+    factor_gpu = (
+        gpu_cache.factor_gpu
+        if gpu_cache is not None
+        else cp.asarray(factor, dtype=cp.complex128)
+    )
+    factor_h_gpu = (
+        gpu_cache.factor_h_gpu
+        if gpu_cache is not None
+        else cp.ascontiguousarray(factor_gpu.conj().T)
+    )
+    if n_max <= computed:
+        norm_gpu = gpu_norm_cached[: n_max + 1]
+        tail_gpu = None
+    else:
+        start_gpu = cp.matmul(gpu_matrix, gpu_state)
+        tail_gpu, end_gpu = _gpu_selector_moment_chain_device(
+            gpu_matrix,
+            e_gpu,
+            n_max,
+            state_gpu=start_gpu,
+            first_order=computed + 1,
+        )
+        del start_gpu, end_gpu
+        norm_gpu = cp.concatenate((gpu_norm_cached, tail_gpu), axis=0)
+    phys_gpu = cp.matmul(cp.matmul(factor_gpu, norm_gpu), factor_h_gpu)
+    result = _seal_from_device(phys_gpu, "reconstructed moments")
+    del phys_gpu
+    if tail_gpu is not None:
+        del norm_gpu, tail_gpu
+    if gpu_cache is None:
+        del e_gpu, factor_gpu, factor_h_gpu
+    return result
 
 
 def gpu_congruence_transform(
@@ -158,18 +277,20 @@ def gpu_conserved_fields(
     factor: ComplexArray,
     normalized_values: ComplexArray,
     source_values: ComplexArray,
-    matrix: ComplexArray,
+    matrix: ComplexArray | None,
     selector: ComplexArray,
     n_max: int,
     gpu_matrix: Any | None = None,
-    gpu_selector: Any | None = None,
+    gpu_cache: _GpuPrefixCache | None = None,
+    download_arrays: bool = True,
 ) -> tuple[
     ComplexArray,
+    ComplexArray | None,
     ComplexArray,
-    ComplexArray,
-    ComplexArray,
+    ComplexArray | None,
     FloatArray,
     FloatArray,
+    Any,
     Any,
     Any,
 ]:
@@ -178,37 +299,52 @@ def gpu_conserved_fields(
     import cupy as cp  # noqa: PLC0415
 
     u_gpu = gpu_matrix if gpu_matrix is not None else cp.asarray(matrix, dtype=cp.complex128)
-    e_gpu = gpu_selector if gpu_selector is not None else cp.asarray(selector, dtype=cp.complex128)
-    factor_gpu = cp.asarray(factor, dtype=cp.complex128)
-    factor_h_gpu = cp.ascontiguousarray(factor_gpu.conj().T)
-
-    coupling_gpu = cp.matmul(factor_gpu, e_gpu.conj().T)
-    coupling = _seal_from_device(coupling_gpu, "coupling")
-    del coupling_gpu
+    if gpu_cache is not None:
+        e_gpu = gpu_cache.selector_gpu
+        factor_gpu = gpu_cache.factor_gpu
+        factor_h_gpu = gpu_cache.factor_h_gpu
+        norm_target_gpu = gpu_cache.norm_target_gpu
+        target_gpu = gpu_cache.target_gpu
+        coupling = gpu_cache.coupling
+    else:
+        e_gpu = cp.asarray(selector, dtype=cp.complex128)
+        factor_gpu = cp.asarray(factor, dtype=cp.complex128)
+        factor_h_gpu = cp.ascontiguousarray(factor_gpu.conj().T)
+        norm_target_gpu = cp.asarray(normalized_values, dtype=cp.complex128)
+        target_gpu = cp.asarray(source_values, dtype=cp.complex128)
+        coupling_gpu = cp.matmul(factor_gpu, e_gpu.conj().T)
+        coupling = _seal_from_device(coupling_gpu, "coupling")
+        del coupling_gpu
 
     norm_recon_gpu, selector_state_gpu = _gpu_selector_moment_chain_device(u_gpu, e_gpu, n_max)
     recon_gpu = cp.matmul(cp.matmul(factor_gpu, norm_recon_gpu), factor_h_gpu)
 
-    norm_target_gpu = cp.asarray(normalized_values, dtype=cp.complex128)
     normalized_residuals = np.asarray(
         cp.asnumpy(cp.linalg.norm(norm_recon_gpu - norm_target_gpu, axis=(1, 2))),
         dtype=np.float64,
     )
-    target_gpu = cp.asarray(source_values, dtype=cp.complex128)
     residuals = _check.readonly_real(
         cp.asnumpy(cp.linalg.norm(recon_gpu - target_gpu, axis=(1, 2))),
         "moment_residuals",
     )
 
-    normalized_reconstructed = _seal_from_device(
-        norm_recon_gpu, "normalized reconstructed moments"
-    )
-    reconstructed = _seal_from_device(recon_gpu, "reconstructed moments")
-    selector_state = _seal_from_device(selector_state_gpu, "selector state")
+    if download_arrays:
+        normalized_reconstructed: ComplexArray | None = _seal_from_device(
+            norm_recon_gpu, "normalized reconstructed moments"
+        )
+        reconstructed = _seal_from_device(recon_gpu, "reconstructed moments")
+        selector_state: ComplexArray | None = _seal_from_device(
+            selector_state_gpu, "selector state"
+        )
+    else:
+        normalized_reconstructed = None
+        reconstructed = np.empty((0, 0, 0), dtype=np.complex128)
+        reconstructed.setflags(write=False)
+        selector_state = None
 
-    del factor_gpu, factor_h_gpu, norm_recon_gpu, recon_gpu, norm_target_gpu, target_gpu
-    if gpu_selector is None:
-        del e_gpu
+    del recon_gpu
+    if gpu_cache is None:
+        del factor_gpu, factor_h_gpu, norm_target_gpu, target_gpu, e_gpu
 
     return (
         coupling,
@@ -219,6 +355,7 @@ def gpu_conserved_fields(
         residuals,
         u_gpu,
         selector_state_gpu,
+        norm_recon_gpu,
     )
 
 
@@ -260,6 +397,63 @@ def gpu_atomic_matrix_moments(
     return result
 
 
+def _repair_size2_clusters_gpu(
+    vectors_gpu: Any,
+    product_gpu: Any,
+    pairs_host: np.ndarray,
+) -> None:
+    """Apply vectorized closed-form 2x2 complex Schur rotations on GPU."""
+
+    import cupy as cp  # noqa: PLC0415
+
+    idx_gpu = cp.asarray(pairs_host, dtype=cp.int32)
+    cols = cp.moveaxis(vectors_gpu[:, idx_gpu], 0, 1)  # (K, D, 2)
+    prods = cp.moveaxis(product_gpu[:, idx_gpu], 0, 1)  # (K, D, 2)
+    blocks = cp.matmul(cols.conj().transpose(0, 2, 1), prods)  # (K, 2, 2)
+
+    a = blocks[:, 0, 0]
+    b = blocks[:, 0, 1]
+    c = blocks[:, 1, 0]
+    d = blocks[:, 1, 1]
+    tau = 0.5 * (a + d)
+    disc = cp.sqrt(0.25 * (a - d) ** 2 + b * c)
+    lam1 = tau + disc
+
+    u0_0 = -b
+    u0_1 = a - lam1
+    n0 = u0_0.real**2 + u0_0.imag**2 + u0_1.real**2 + u0_1.imag**2
+
+    u1_0 = d - lam1
+    u1_1 = -c
+    n1 = u1_0.real**2 + u1_0.imag**2 + u1_1.real**2 + u1_1.imag**2
+
+    pick0 = n0 >= n1
+    r1_0 = cp.where(pick0, u0_0, u1_0)
+    r1_1 = cp.where(pick0, u0_1, u1_1)
+    norm_sq = cp.maximum(n0, n1)
+    deg = norm_sq <= 0.0
+    r1_0 = cp.where(deg, 1.0 + 0.0j, r1_0)
+    r1_1 = cp.where(deg, 0.0 + 0.0j, r1_1)
+    inv_norm = cp.where(deg, 1.0, 1.0 / cp.sqrt(cp.maximum(norm_sq, 1.0e-300)))
+    r1_0 = r1_0 * inv_norm
+    r1_1 = r1_1 * inv_norm
+
+    rot = cp.empty_like(blocks)
+    rot[:, 0, 0] = r1_0
+    rot[:, 1, 0] = r1_1
+    rot[:, 0, 1] = -r1_1.conj()
+    rot[:, 1, 1] = r1_0.conj()
+
+    new_cols = cp.matmul(cols, rot)
+    new_prods = cp.matmul(prods, rot)
+    for pair_pos, (i0, i1) in enumerate(pairs_host.tolist()):
+        vectors_gpu[:, i0] = new_cols[pair_pos, :, 0]
+        vectors_gpu[:, i1] = new_cols[pair_pos, :, 1]
+        product_gpu[:, i0] = new_prods[pair_pos, :, 0]
+        product_gpu[:, i1] = new_prods[pair_pos, :, 1]
+    del idx_gpu, cols, prods, blocks, rot, new_cols, new_prods
+
+
 def _gpu_eigendecomposition_device(
     u_gpu: Any,
     residual_threshold: float,
@@ -280,7 +474,6 @@ def _gpu_eigendecomposition_device(
     if residual <= residual_threshold:
         return diagonal_gpu, vectors_gpu, product_gpu, residual, True
 
-    # Mirrored atoms share a cos(theta) and mix; repair each cluster on its block.
     diagonal_host = cp.asnumpy(diagonal_gpu)
     values = np.real(diagonal_host)
     order = np.argsort(values, kind="stable")
@@ -291,8 +484,15 @@ def _gpu_eigendecomposition_device(
     clusters = np.split(np.arange(dimension), boundaries)
     largest = max((c.size for c in clusters), default=0)
     if 1 < largest < dimension:
+        size2_pairs = [order[c] for c in clusters if c.size == 2]
+        if size2_pairs:
+            _repair_size2_clusters_gpu(
+                vectors_gpu,
+                product_gpu,
+                np.asarray(size2_pairs, dtype=np.int32),
+            )
         for cluster in clusters:
-            if cluster.size < 2:
+            if cluster.size < 3:
                 continue
             orig_idx = cp.asarray(order[cluster])
             cols_gpu = vectors_gpu[:, orig_idx]
@@ -322,8 +522,8 @@ def gpu_unitary_eigendecomposition(
     import cupy as cp  # noqa: PLC0415
 
     u_gpu = cp.asarray(matrix, dtype=cp.complex128)
-    diagonal_gpu, vectors_gpu, product_gpu, residual, converged = _gpu_eigendecomposition_device(
-        u_gpu, residual_threshold
+    diagonal_gpu, vectors_gpu, product_gpu, residual, converged = (
+        _gpu_eigendecomposition_device(u_gpu, residual_threshold)
     )
     del u_gpu
     if not converged:
@@ -337,19 +537,20 @@ def gpu_unitary_eigendecomposition(
 
 
 def gpu_unit_circle_atoms(
-    matrix: ComplexArray,
+    dimension: int,
+    matrix: ComplexArray | None,
     coupling: ComplexArray,
     conserved_order: int,
     target: ComplexArray,
     thresholds: FloatArray,
     *,
     gpu_matrix: Any | None = None,
+    gpu_cache: _GpuPrefixCache | None = None,
 ) -> dict[str, Any] | None:
     """Extract and validate unit-circle atoms on GPU without downloading ``D x D`` arrays."""
 
     import cupy as cp  # noqa: PLC0415
 
-    dimension = int(matrix.shape[0])
     matrix_scale = max(1.0, math.sqrt(dimension))
     schur_threshold = limits.ROUNDOFF_TOLERANCE * matrix_scale
 
@@ -404,15 +605,25 @@ def gpu_unit_circle_atoms(
     nodes = np.ascontiguousarray(nodes_unordered[order])
     order_gpu = cp.asarray(order)
     nodes_gpu = cp.asarray(nodes, dtype=cp.complex128)
-    coupling_gpu = cp.asarray(coupling, dtype=cp.complex128)
+    coupling_gpu = (
+        gpu_cache.coupling_gpu
+        if gpu_cache is not None
+        else cp.asarray(coupling, dtype=cp.complex128)
+    )
     couplings_gpu = cp.matmul(coupling_gpu, vectors_gpu)[:, order_gpu]
-    del coupling_gpu, vectors_gpu, order_gpu
+    del vectors_gpu, order_gpu
+    if gpu_cache is None:
+        del coupling_gpu
 
     trace_weights_gpu = cp.sum(couplings_gpu.real**2 + couplings_gpu.imag**2, axis=0)
     reconstructed_gpu = _gpu_atomic_matrix_moments_device(
         nodes_gpu, couplings_gpu, conserved_order
     )
-    target_gpu = cp.asarray(target, dtype=cp.complex128)
+    target_gpu = (
+        gpu_cache.target_gpu[: conserved_order + 1]
+        if gpu_cache is not None
+        else cp.asarray(target, dtype=cp.complex128)
+    )
     moment_residuals = np.asarray(
         cp.asnumpy(cp.linalg.norm(reconstructed_gpu - target_gpu, axis=(1, 2))),
         dtype=np.float64,
@@ -421,7 +632,9 @@ def gpu_unit_circle_atoms(
     trace_weights = _check.readonly_real(cp.asnumpy(trace_weights_gpu), "trace_weights")
     nodes = _check.readonly_complex(nodes, "nodes")
     moment_residuals = _check.readonly_real(moment_residuals, "moment_residuals")
-    del nodes_gpu, couplings_gpu, trace_weights_gpu, reconstructed_gpu, target_gpu
+    del nodes_gpu, couplings_gpu, trace_weights_gpu, reconstructed_gpu
+    if gpu_cache is None:
+        del target_gpu
 
     failed = np.flatnonzero(moment_residuals > thresholds)
     if failed.size:

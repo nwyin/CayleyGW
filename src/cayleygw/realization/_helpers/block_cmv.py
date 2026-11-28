@@ -13,7 +13,12 @@ from ..._helpers.errors import RefusalError
 from ..._helpers.tolerances import Tolerances
 from ..._helpers.validate import ComplexArray, _check
 from ...tools.records.realization import BlockSchurParameters, BlockSchurStep
-from .base import _canonical_terminal_unitary, _conserved_fields, _unitarity_residual
+from .base import (
+    _canonical_terminal_unitary,
+    _conserved_fields,
+    _scalar_unitary_value,
+    _unitarity_residual,
+)
 from .gpu_realization import (
     build_gpu_prefix_cache,
     gpu_realization_active,
@@ -64,6 +69,26 @@ def _step_from_choice(
     """
 
     raw = _check.readonly_complex(choice_parameter, "choice_parameter")
+    scalar = _scalar_unitary_value(raw, 64.0 * float(np.finfo(np.float64).eps))
+    if scalar is not None:
+        dimension = int(raw.shape[0])
+        choice = _check.readonly_complex(
+            scalar * np.eye(dimension, dtype=np.complex128),
+            "choice_parameter",
+        )
+        empty_basis = _check.readonly_complex(
+            np.zeros((dimension, 0), dtype=np.complex128),
+            "defect_basis",
+        )
+        empty_values = _check.readonly_real(np.zeros(0, dtype=np.float64), "defect_eigenvalues")
+        return BlockSchurStep(
+            choice_parameter=choice,
+            left_defect_basis=empty_basis,
+            right_defect_basis=empty_basis,
+            defect_eigenvalues=empty_values,
+            rotation=choice,
+            contraction_ratio=0.0,
+        )
     left_vectors, raw_singular_values, right_adjoint = np.linalg.svd(
         raw,
         full_matrices=True,
@@ -215,6 +240,14 @@ def _block_diagonal_residual_square(
     total = 0.0
     for start, stop in spans:
         block = factor[start:stop, start:stop]
+        if start == stop:
+            continue
+        diag = np.diagonal(block)
+        z = complex(diag[0])
+        if np.all(diag == z) and int(np.count_nonzero(block)) == (stop - start):
+            err = abs(z) ** 2 - 1.0
+            total += float(stop - start) * float(err * err)
+            continue
         identity = np.eye(stop - start, dtype=np.complex128)
         total += float(np.linalg.norm(block.conj().T @ block - identity) ** 2)
     return total
@@ -290,14 +323,17 @@ def _assemble_block_cmv(
     terminal_unitary: Any,
     tolerances: Tolerances,
     prefix: _AssemblyPrefix | None = None,
+    *,
+    download_matrix: bool = True,
 ) -> tuple[
     tuple[BlockSchurStep, ...],
     ComplexArray,
     ComplexArray | None,
     ComplexArray | None,
-    ComplexArray,
+    ComplexArray | None,
     bool,
     Any,
+    int,
 ]:
     """Complete the choice sequence with the terminal block and assemble ``L M``.
 
@@ -393,12 +429,15 @@ def _assemble_block_cmv(
         bound = math.sqrt(max(left_square, 0.0)) + math.sqrt(max(right_square, 0.0))
         if bound <= threshold:
             if prefix._gpu_cache is not None and gpu_realization_active(total_dimension):
+                scalar = _scalar_unitary_value(terminal_step.rotation, threshold)
                 matrix_out, gpu_matrix = gpu_reclose_matrix(
                     prefix._gpu_cache,
                     terminal_step.rotation,
                     start,
                     stop,
                     prefix.in_left,
+                    rotation_scalar=scalar,
+                    download_matrix=download_matrix,
                 )
             else:
                 matrix = prefix.matrix.copy()
@@ -444,6 +483,7 @@ def _assemble_block_cmv(
         matrix_out,
         terminal_from_moments,
         gpu_matrix,
+        total_dimension,
     )
 
 
@@ -454,6 +494,7 @@ def _assembly_prefix(
     right: ComplexArray,
     matrix: ComplexArray,
     rank: int,
+    normalization: NormalizedMatrixCayleyMoments,
     gpu_matrix: Any | None = None,
 ) -> _AssemblyPrefix | None:
     """Return the terminal-independent part of an ``L M`` assembly, or ``None``.
@@ -479,7 +520,15 @@ def _assembly_prefix(
     gpu_cache: Any = None
     if gpu_realization_active(matrix.shape[0]):
         band = right[start:stop, :] if in_left else left[:, start:stop]
-        gpu_cache = build_gpu_prefix_cache(matrix, band, rank, gpu_matrix=gpu_matrix)
+        gpu_cache = build_gpu_prefix_cache(
+            matrix,
+            band,
+            rank,
+            normalization.support_factor,
+            normalization.values,
+            normalization.source.values,
+            gpu_matrix=gpu_matrix,
+        )
     return _AssemblyPrefix(
         left=_check.readonly_complex(left, "cached left_factor"),
         right=_check.readonly_complex(right, "cached right_factor"),
@@ -499,6 +548,8 @@ def _realize_block_cmv_from_prefix(
     terminal_unitary: Any,
     tolerances: Tolerances,
     prefix: _AssemblyPrefix | None,
+    *,
+    download_matrix: bool = True,
 ) -> dict[str, Any]:
     """Assemble and check one closure of a prepared recursion, and return its fields.
 
@@ -516,16 +567,20 @@ def _realize_block_cmv_from_prefix(
         matrix,
         terminal_from_moments,
         gpu_matrix,
-    ) = _assemble_block_cmv(parameters, terminal_unitary, tolerances, prefix)
-    dimension = matrix.shape[0]
+        dimension,
+    ) = _assemble_block_cmv(
+        parameters,
+        terminal_unitary,
+        tolerances,
+        prefix,
+        download_matrix=download_matrix,
+    )
     selector = np.zeros((dimension, rank), dtype=np.complex128)
     selector[:rank] = np.eye(rank, dtype=np.complex128)
     selector.setflags(write=False)
     scales = np.linalg.norm(normalization.source.values, axis=(1, 2))
     normalized_scales = np.linalg.norm(normalization.values, axis=(1, 2))
-    gpu_selector = (
-        prefix._gpu_cache[2] if (prefix is not None and prefix._gpu_cache is not None) else None
-    )
+    gpu_cache = prefix._gpu_cache if prefix is not None else None
     fields = _conserved_fields(
         normalization,
         matrix,
@@ -533,11 +588,13 @@ def _realize_block_cmv_from_prefix(
         limits.BLOCK_CMV_MOMENT_TOLERANCE * (1.0 + scales),
         limits.BLOCK_CMV_MOMENT_TOLERANCE * (1.0 + normalized_scales),
         "finite block-CMV realization",
+        dimension=dimension,
         gpu_matrix=gpu_matrix,
-        gpu_selector=gpu_selector,
+        gpu_cache=gpu_cache,
+        download_arrays=download_matrix,
     )
     if prefix is None:
-        assert left is not None and right is not None
+        assert left is not None and right is not None and matrix is not None
         prefix = _assembly_prefix(
             parameters,
             complete_steps,
@@ -545,6 +602,7 @@ def _realize_block_cmv_from_prefix(
             right,
             matrix,
             rank,
+            normalization,
             gpu_matrix=fields.get("_gpu_matrix"),
         )
     return dict(

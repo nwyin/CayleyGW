@@ -17,6 +17,8 @@ from ..._helpers.validate import BoolArray, ComplexArray, FloatArray, _check
 from ...tools.parallel import evaluate_by_index
 from ...tools.records.realization import SectorClosureDiagnostics
 from .base import _atomic_matrix_moments, _ranking_key, _selection_key
+from .block_cmv import _realize_block_cmv_from_prefix
+from .gpu_realization import gpu_realization_active
 from .gpu_realization import gpu_congruence_transform, gpu_realization_active
 
 if TYPE_CHECKING:
@@ -378,10 +380,27 @@ def _phase_evaluator(
         """Build and classify one closure; ``reclose`` never writes the shared cache."""
 
         terminal = np.exp(1.0j * phase) * identity
-        realization = canonical_realization.reclose(
-            terminal,
-            tolerances=tolerances,
-        )
+        prefix = getattr(canonical_realization, "_prefix", None)
+        if (
+            prefix is not None
+            and not canonical_realization.terminal_from_moments
+            and gpu_realization_active(canonical_realization.dimension)
+        ):
+            realization = type(canonical_realization)(
+                **_realize_block_cmv_from_prefix(
+                    canonical_realization.normalization,
+                    getattr(canonical_realization, "_parameters"),
+                    terminal,
+                    tolerances,
+                    prefix,
+                    download_matrix=False,
+                )
+            )
+        else:
+            realization = canonical_realization.reclose(
+                terminal,
+                tolerances=tolerances,
+            )
         return _closure_candidate(
             realization,
             phase,

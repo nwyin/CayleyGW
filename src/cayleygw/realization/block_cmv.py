@@ -52,6 +52,8 @@ class BlockCMVRealization(UnitaryMomentRealization):
             _selector_state=None,
             _gpu_matrix=None,
             _gpu_selector_state=None,
+            _gpu_norm_reconstructed=None,
+            _gpu_prefix_cache=None,
             _prefix=None,
         )
 

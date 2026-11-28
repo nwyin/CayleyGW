@@ -36,6 +36,7 @@ from ._helpers.base import (
 )
 from ._helpers.gpu_realization import (
     gpu_congruence_transform,
+    gpu_matrix_moments_from_device,
     gpu_realization_active,
     gpu_selector_moment_tail,
 )
@@ -75,6 +76,8 @@ class UnitaryMomentRealization:
     _selector_state: ComplexArray | None = field(default=None, repr=False, compare=False)
     _gpu_matrix: Any = field(default=None, repr=False, compare=False)
     _gpu_selector_state: Any = field(default=None, repr=False, compare=False)
+    _gpu_norm_reconstructed: Any = field(default=None, repr=False, compare=False)
+    _gpu_prefix_cache: Any = field(default=None, repr=False, compare=False)
 
     @staticmethod
     def normalize(moments: MatrixCayleyMoments | Any) -> NormalizedMatrixCayleyMoments:
@@ -154,6 +157,8 @@ class UnitaryMomentRealization:
             _selector_state=None,
             _gpu_matrix=None,
             _gpu_selector_state=None,
+            _gpu_norm_reconstructed=None,
+            _gpu_prefix_cache=None,
         )
 
     def require_matrix(self) -> ComplexArray:
@@ -208,8 +213,24 @@ class UnitaryMomentRealization:
     def matrix_moments(self, n_max: int) -> ComplexArray:
         r"""Return the physical moments ``B U**n B.H`` through order ``n_max``."""
 
+        order = _check.nonnegative_integer(n_max, "n_max")
         factor = self.normalization.support_factor
-        normalized = self.normalized_matrix_moments(n_max)
+        if (
+            gpu_realization_active(self.dimension)
+            and self._gpu_matrix is not None
+            and self._gpu_norm_reconstructed is not None
+            and self._gpu_selector_state is not None
+        ):
+            return gpu_matrix_moments_from_device(
+                self._gpu_matrix,
+                self._gpu_norm_reconstructed,
+                self._gpu_selector_state,
+                self.selector,
+                factor,
+                order,
+                gpu_cache=self._gpu_prefix_cache,
+            )
+        normalized = self.normalized_matrix_moments(order)
         if gpu_realization_active(self.dimension):
             return _check.readonly_complex(
                 gpu_congruence_transform(factor, normalized),
@@ -235,6 +256,11 @@ class UnitaryMomentRealization:
         if order <= computed:
             return cached[: order + 1]
         if gpu_realization_active(self.dimension):
+            gpu_selector = (
+                self._gpu_prefix_cache.selector_gpu
+                if self._gpu_prefix_cache is not None
+                else None
+            )
             tail = gpu_selector_moment_tail(
                 matrix,
                 self.selector,
@@ -243,6 +269,7 @@ class UnitaryMomentRealization:
                 order,
                 gpu_matrix=self._gpu_matrix,
                 gpu_state=self._gpu_selector_state,
+                gpu_selector=gpu_selector,
             )
         else:
             tail, _ = _selector_moment_chain(

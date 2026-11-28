@@ -16,6 +16,7 @@ from ..._helpers import tolerances as limits
 from ..._helpers.errors import RefusalError, ValidationError
 from ..._helpers.validate import ComplexArray, FloatArray, _check
 from .gpu_realization import (
+    download_device_array,
     gpu_atomic_matrix_moments,
     gpu_conserved_fields,
     gpu_realization_active,
@@ -59,6 +60,22 @@ def _unitarity_residual(matrix: ComplexArray) -> float:
     return float(np.linalg.norm(matrix.conj().T @ matrix - identity, ord="fro"))
 
 
+def _scalar_unitary_value(matrix: ComplexArray, threshold: float) -> complex | None:
+    """Return ``z / |z|`` if ``matrix`` is exactly ``z * I`` with ``||z|-1| <= threshold``."""
+
+    dimension = int(matrix.shape[0])
+    if dimension == 0:
+        return None
+    diagonal = np.diagonal(matrix)
+    z = complex(diagonal[0])
+    magnitude = abs(z)
+    if abs(magnitude - 1.0) > threshold:
+        return None
+    if np.all(diagonal == z) and int(np.count_nonzero(matrix)) == dimension:
+        return z / magnitude
+    return None
+
+
 def _canonical_terminal_unitary(value: Any, dimension: int) -> ComplexArray:
     """Validate and polar-project a terminal unitary; ``None`` is the identity."""
 
@@ -70,9 +87,15 @@ def _canonical_terminal_unitary(value: Any, dimension: int) -> ComplexArray:
             raise ValidationError(f"terminal_unitary must have shape ({dimension}, {dimension})")
     if dimension == 0:
         return _check.readonly_complex(matrix, "terminal_unitary")
+    threshold = limits.ROUNDOFF_TOLERANCE * max(1.0, math.sqrt(dimension))
+    scalar = _scalar_unitary_value(matrix, threshold)
+    if scalar is not None:
+        return _check.readonly_complex(
+            scalar * np.eye(dimension, dtype=np.complex128),
+            "terminal_unitary",
+        )
     left_residual = _unitarity_residual(matrix)
     right_residual = _unitarity_residual(matrix.conj().T)
-    threshold = limits.ROUNDOFF_TOLERANCE * max(1.0, math.sqrt(dimension))
     if max(left_residual, right_residual) > threshold:
         raise RefusalError(
             "terminal_unitary is not unitary within tolerance: "
@@ -132,15 +155,17 @@ def _check_conservation(
 
 def _conserved_fields(
     normalization: NormalizedMatrixCayleyMoments,
-    matrix: ComplexArray,
+    matrix: ComplexArray | None,
     selector: ComplexArray,
     thresholds: FloatArray,
     normalized_thresholds: FloatArray,
     realization: str,
     suffix: str = "",
     *,
+    dimension: int | None = None,
     gpu_matrix: Any | None = None,
-    gpu_selector: Any | None = None,
+    gpu_cache: Any | None = None,
+    download_arrays: bool = True,
 ) -> dict[str, Any]:
     """Rebuild the supplied moments from ``U`` and ``E``, check them, and return the fields.
 
@@ -149,8 +174,10 @@ def _conserved_fields(
     """
 
     factor = normalization.support_factor
+    active_dim = int(matrix.shape[0]) if matrix is not None else int(dimension or selector.shape[0])
     gpu_selector_state: Any = None
-    if gpu_realization_active(matrix.shape[0]):
+    gpu_norm_reconstructed: Any = None
+    if gpu_realization_active(active_dim):
         (
             coupling,
             normalized_reconstructed,
@@ -160,6 +187,7 @@ def _conserved_fields(
             residuals,
             gpu_matrix,
             gpu_selector_state,
+            gpu_norm_reconstructed,
         ) = gpu_conserved_fields(
             factor=factor,
             normalized_values=normalization.values,
@@ -168,9 +196,11 @@ def _conserved_fields(
             selector=selector,
             n_max=normalization.n_max,
             gpu_matrix=gpu_matrix,
-            gpu_selector=gpu_selector,
+            gpu_cache=gpu_cache,
+            download_arrays=download_arrays,
         )
     else:
+        assert matrix is not None
         coupling = _check.readonly_complex(factor @ selector.conj().T, "coupling")
         normalized_reconstructed, selector_state = _selector_moment_chain(
             matrix, selector, normalization.n_max
@@ -207,6 +237,8 @@ def _conserved_fields(
         "_selector_state": selector_state,
         "_gpu_matrix": gpu_matrix,
         "_gpu_selector_state": gpu_selector_state,
+        "_gpu_norm_reconstructed": gpu_norm_reconstructed,
+        "_gpu_prefix_cache": gpu_cache,
     }
 
 
@@ -503,22 +535,36 @@ def _unit_circle_atoms(realization: UnitaryMomentRealization) -> dict[str, Any]:
         base_tolerance=limits.RELATIVE_TOLERANCE,
         absolute_tolerance=limits.ABSOLUTE_TOLERANCE,
     )
-    if gpu_realization_active(dimension):
+    if gpu_realization_active(dimension) and (
+        realization.matrix is not None or realization._gpu_matrix is not None
+    ):
+        target = realization.normalization.source.values[: realization.conserved_order + 1]
+        thresholds = realization.physical_moment_acceptance_thresholds(
+            base_tolerance=limits.RELATIVE_TOLERANCE,
+            absolute_tolerance=limits.ABSOLUTE_TOLERANCE,
+        )[: realization.conserved_order + 1]
         gpu_atoms = gpu_unit_circle_atoms(
+            dimension,
             realization.matrix,
             realization.coupling,
             realization.conserved_order,
-            realization.normalization.source.values,
+            target,
             thresholds,
             gpu_matrix=realization._gpu_matrix,
+            gpu_cache=realization._gpu_prefix_cache,
         )
         if gpu_atoms is not None:
             return gpu_atoms
 
+    host_matrix = (
+        realization.matrix
+        if realization.matrix is not None
+        else download_device_array(realization._gpu_matrix)
+    )
     matrix_scale = max(1.0, math.sqrt(dimension))
     schur_threshold = limits.ROUNDOFF_TOLERANCE * matrix_scale
     raw_nodes, eigenvectors, image, schur_residual = _unitary_eigendecomposition(
-        realization.matrix,
+        host_matrix,
         schur_threshold,
     )
     if schur_residual > schur_threshold:
