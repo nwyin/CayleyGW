@@ -16,6 +16,7 @@ from scipy.linalg import schur
 from ..._helpers import tolerances as limits
 from ..._helpers.errors import RefusalError
 from ..._helpers.gpu import to_numpy, use_gpu_eigh
+from ..._helpers.ozaki import gpu_zgemm
 from ..._helpers.validate import ComplexArray, FloatArray, _check
 
 GPU_REALIZATION_MIN_DIM = 256
@@ -446,12 +447,61 @@ def _repair_size2_clusters_gpu(
 
     new_cols = cp.matmul(cols, rot)
     new_prods = cp.matmul(prods, rot)
-    for pair_pos, (i0, i1) in enumerate(pairs_host.tolist()):
-        vectors_gpu[:, i0] = new_cols[pair_pos, :, 0]
-        vectors_gpu[:, i1] = new_cols[pair_pos, :, 1]
-        product_gpu[:, i0] = new_prods[pair_pos, :, 0]
-        product_gpu[:, i1] = new_prods[pair_pos, :, 1]
-    del idx_gpu, cols, prods, blocks, rot, new_cols, new_prods
+    dim = int(vectors_gpu.shape[0])
+    k_pairs = int(pairs_host.shape[0])
+    flat_idx = idx_gpu.reshape(-1)
+    vectors_gpu[:, flat_idx] = cp.moveaxis(new_cols, 0, 1).reshape(dim, 2 * k_pairs)
+    product_gpu[:, flat_idx] = cp.moveaxis(new_prods, 0, 1).reshape(dim, 2 * k_pairs)
+    del idx_gpu, cols, prods, blocks, rot, new_cols, new_prods, flat_idx
+
+
+def _repair_clusters_on_gpu(
+    vectors_gpu: Any,
+    product_gpu: Any,
+    diag_host: np.ndarray,
+    dimension: int,
+    *,
+    sort_by: str,
+    gap_threshold: float,
+    max_cluster_limit: int | None = None,
+) -> bool:
+    """Repair near-degenerate clusters on GPU via 2x2 closed-form and >=3 Schur blocks."""
+
+    import cupy as cp  # noqa: PLC0415
+
+    values = np.real(diag_host) if sort_by == "real" else np.angle(diag_host)
+    order = np.argsort(values, kind="stable")
+    sorted_vals = values[order]
+    boundaries = np.flatnonzero(np.diff(sorted_vals) > gap_threshold) + 1
+    clusters = np.split(np.arange(dimension), boundaries)
+    largest = max((c.size for c in clusters), default=0)
+    if largest <= 1:
+        return True
+    if max_cluster_limit is not None and largest > max_cluster_limit:
+        return False
+    if largest >= dimension:
+        return False
+
+    size2_pairs = [order[c] for c in clusters if c.size == 2]
+    if size2_pairs:
+        _repair_size2_clusters_gpu(
+            vectors_gpu,
+            product_gpu,
+            np.asarray(size2_pairs, dtype=np.int32),
+        )
+    for cluster in clusters:
+        if cluster.size < 3:
+            continue
+        orig_idx = cp.asarray(order[cluster])
+        cols_gpu = vectors_gpu[:, orig_idx]
+        prod_cols_gpu = product_gpu[:, orig_idx]
+        block = cp.asnumpy(cp.matmul(cols_gpu.conj().T, prod_cols_gpu))
+        _, rotation = schur(block, output="complex")
+        rot_gpu = cp.asarray(rotation, dtype=cp.complex128)
+        vectors_gpu[:, orig_idx] = cp.matmul(cols_gpu, rot_gpu)
+        product_gpu[:, orig_idx] = cp.matmul(prod_cols_gpu, rot_gpu)
+        del orig_idx, cols_gpu, prod_cols_gpu, rot_gpu
+    return True
 
 
 def _gpu_eigendecomposition_device(
@@ -466,7 +516,7 @@ def _gpu_eigendecomposition_device(
     hermitian_gpu = 0.5 * (u_gpu + u_gpu.conj().T)
     _, vectors_gpu = cp.linalg.eigh(hermitian_gpu)
     del hermitian_gpu
-    product_gpu = cp.matmul(u_gpu, vectors_gpu)
+    product_gpu = gpu_zgemm(u_gpu, vectors_gpu)
     diagonal_gpu = cp.sum(vectors_gpu.conj() * product_gpu, axis=0)
     residual = float(
         cp.linalg.norm(product_gpu - vectors_gpu * diagonal_gpu[None, :], ord="fro")
@@ -475,34 +525,16 @@ def _gpu_eigendecomposition_device(
         return diagonal_gpu, vectors_gpu, product_gpu, residual, True
 
     diagonal_host = cp.asnumpy(diagonal_gpu)
-    values = np.real(diagonal_host)
-    order = np.argsort(values, kind="stable")
-    values = values[order]
     epsilon = float(np.finfo(np.float64).eps)
     gap_threshold = min(0.5, max(8.0 * epsilon, epsilon / max(residual_threshold, epsilon)))
-    boundaries = np.flatnonzero(np.diff(values) > gap_threshold) + 1
-    clusters = np.split(np.arange(dimension), boundaries)
-    largest = max((c.size for c in clusters), default=0)
-    if 1 < largest < dimension:
-        size2_pairs = [order[c] for c in clusters if c.size == 2]
-        if size2_pairs:
-            _repair_size2_clusters_gpu(
-                vectors_gpu,
-                product_gpu,
-                np.asarray(size2_pairs, dtype=np.int32),
-            )
-        for cluster in clusters:
-            if cluster.size < 3:
-                continue
-            orig_idx = cp.asarray(order[cluster])
-            cols_gpu = vectors_gpu[:, orig_idx]
-            prod_cols_gpu = product_gpu[:, orig_idx]
-            block = cp.asnumpy(cp.matmul(cols_gpu.conj().T, prod_cols_gpu))
-            _, rotation = schur(block, output="complex")
-            rot_gpu = cp.asarray(rotation, dtype=cp.complex128)
-            vectors_gpu[:, orig_idx] = cp.matmul(cols_gpu, rot_gpu)
-            product_gpu[:, orig_idx] = cp.matmul(prod_cols_gpu, rot_gpu)
-            del orig_idx, cols_gpu, prod_cols_gpu, rot_gpu
+    if _repair_clusters_on_gpu(
+        vectors_gpu,
+        product_gpu,
+        diagonal_host,
+        dimension,
+        sort_by="real",
+        gap_threshold=gap_threshold,
+    ):
         diagonal_gpu = cp.sum(vectors_gpu.conj() * product_gpu, axis=0)
         residual = float(
             cp.linalg.norm(product_gpu - vectors_gpu * diagonal_gpu[None, :], ord="fro")
