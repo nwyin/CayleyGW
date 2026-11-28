@@ -213,6 +213,7 @@ def _gpu_contract_external(
     auxiliary_gpu: Any,
     *,
     mixed: bool,
+    out: Any | None = None,
 ) -> Any:
     """Return ``C_k = B A_k B.T`` on GPU for every order ``k``."""
 
@@ -220,7 +221,8 @@ def _gpu_contract_external(
 
     orders, naux, _ = auxiliary_gpu.shape
     nmo = int(factors_gpu.shape[0])
-    out = cp.empty((orders, nmo, nmo), dtype=cp.complex128)
+    if out is None:
+        out = cp.empty((orders, nmo, nmo), dtype=cp.complex128)
     if mixed:
         b_f32 = factors_gpu.astype(cp.float32, copy=False)
         a_r = auxiliary_gpu.real.astype(cp.float32, copy=False)
@@ -233,6 +235,21 @@ def _gpu_contract_external(
     out.real = cp.matmul(cp.ascontiguousarray(half.real), factors_gpu.T)
     out.imag = cp.matmul(cp.ascontiguousarray(half.imag), factors_gpu.T)
     return out
+
+
+def _stage_factors_on_gpu(factors_host: Any, naux: int, nmo: int) -> Any:
+    """Copy ``(naux, nmo, nmo)`` DF factors to ``(nmo, nmo, naux)`` in bounded chunks."""
+
+    import cupy as cp  # noqa: PLC0415
+
+    factors_orb_gpu = cp.empty((nmo, nmo, naux), dtype=cp.float64)
+    chunk_p = max(1, min(naux, (64 * 1024 * 1024) // max(1, nmo * nmo * 8)))
+    for p0 in range(0, naux, chunk_p):
+        p1 = min(p0 + chunk_p, naux)
+        chunk_gpu = cp.asarray(factors_host[p0:p1], dtype=cp.float64)
+        factors_orb_gpu[:, :, p0:p1] = chunk_gpu.transpose(2, 1, 0)
+        del chunk_gpu
+    return factors_orb_gpu
 
 
 def gpu_contour_moments(
@@ -248,6 +265,7 @@ def gpu_contour_moments(
     *,
     precision: Precision = "fp64",
     storage_tier: StorageTier | None = None,
+    factors_on_gpu: bool | None = None,
 ) -> dict[Sector, ComplexArray]:
     """Run contour node Woodbury solves and orbital moment contractions on GPU.
 
@@ -368,108 +386,139 @@ def gpu_contour_moments(
             tri_mult = 2 if tier == "vram" else 3
             aux_tri_bytes_per_orb = max(1, tri_mult * order_count * tri_node_bytes)
             reserved_bytes = (
-                order_count * (naux * naux + nmo * nmo + 2 * nmo * naux) * 16
+                order_count * (naux * naux + 2 * nmo * nmo + 2 * nmo * naux) * 16
                 + stream_chunk_bytes
             )
-            avail_for_block = max(
-                aux_tri_bytes_per_orb,
-                int(0.40 * max(0, free_after - reserved_bytes)),
+            factors_bytes = naux * nmo * nmo * 8
+            keep_factors_on_gpu = (
+                factors_bytes < int(0.35 * max(0, free_after - reserved_bytes))
+                if factors_on_gpu is None
+                else bool(factors_on_gpu)
             )
-            max_gpu_block = max(1, min(32, avail_for_block // aux_tri_bytes_per_orb))
-            eff_block = min(max(block_size, min(8, max_gpu_block)), max_gpu_block)
+            factors_orb_gpu: Any = None
+            try:
+                if keep_factors_on_gpu:
+                    factors_orb_gpu = _stage_factors_on_gpu(resolvent.factors, naux, nmo)
+                    reserved_bytes += factors_bytes
+                avail_for_block = max(
+                    aux_tri_bytes_per_orb,
+                    int(0.40 * max(0, free_after - reserved_bytes)),
+                )
+                max_gpu_block = max(1, min(32, avail_for_block // aux_tri_bytes_per_orb))
+                eff_block = min(max(block_size, min(8, max_gpu_block)), max_gpu_block)
 
-            quadrature_weights = float(power) * (0.5 * weights)
-            nodes_gpu = cp.asarray(nodes, dtype=cp.complex128)
-            qweights_gpu = cp.asarray(quadrature_weights, dtype=cp.complex128)
-            upper_gpu = slice(0, local_node_count)
-            lower_idx_gpu = cp.arange(node_count - 1, node_count - 1 - local_node_count, -1)
+                quadrature_weights = float(power) * (0.5 * weights)
+                nodes_gpu = cp.asarray(nodes, dtype=cp.complex128)
+                qweights_gpu = cp.asarray(quadrature_weights, dtype=cp.complex128)
+                upper_gpu = slice(0, local_node_count)
+                lower_idx_gpu = cp.arange(node_count - 1, node_count - 1 - local_node_count, -1)
 
-            aux_orb = cp.empty((order_count, naux, naux), dtype=cp.complex128)
-            totals_by_sector: dict[Sector, ComplexArray] = {}
-            with stages.stage(
-                "quadrature and moment contraction",
-                n_max=order,
-                n_orbitals=sum(internal[sector].size for sector in Sector),
-            ):
-                for sector in Sector:
-                    sector_internal = internal[sector]
-                    sign = -1.0 if sector is Sector.HOLE else 1.0
-                    total_gpu = cp.zeros((order_count, nmo, nmo), dtype=cp.complex128)
-                    for start in range(0, sector_internal.size, eff_block):
-                        stop = min(start + eff_block, sector_internal.size)
-                        orb_block = sector_internal[start:stop]
-                        bsz = orb_block.size
-                        e_gpu = cp.asarray(reference.mo_energy[orb_block], dtype=cp.float64)
-                        freqs = e_gpu[:, None] + sign * nodes_gpu[None, :]
-                        offsets = freqs - mapping.center
-                        cayley = (offsets + 1j * mapping.scale) / (offsets - 1j * mapping.scale)
-                        powers = cp.empty((bsz, order_count, node_count), dtype=cp.complex128)
-                        powers[:, 0, :] = 1.0
-                        for m_ord in range(order):
-                            powers[:, m_ord + 1, :] = powers[:, m_ord, :] * cayley
-                        power_rows = bsz * order_count
-                        upper_p = (
-                            powers[:, :, upper_gpu] * qweights_gpu[None, None, upper_gpu]
-                        ).reshape(power_rows, local_node_count)
-                        lower_p = (
-                            powers[:, :, lower_idx_gpu]
-                            * qweights_gpu[None, None, lower_idx_gpu]
-                        ).reshape(power_rows, local_node_count).conj()
-                        stacked_p = cp.concatenate((upper_p, lower_p), axis=0)
-                        del e_gpu, freqs, offsets, cayley, powers, upper_p, lower_p
-                        if tier == "vram":
-                            stacked_flat_tri = cp.matmul(stacked_p, projected_tri)
+                aux_orb = cp.empty((order_count, naux, naux), dtype=cp.complex128)
+                contrib_buf = cp.empty((order_count, nmo, nmo), dtype=cp.complex128)
+                totals_by_sector: dict[Sector, ComplexArray] = {}
+                with stages.stage(
+                    "quadrature and moment contraction",
+                    n_max=order,
+                    n_orbitals=sum(internal[sector].size for sector in Sector),
+                ):
+                    for sector in Sector:
+                        sector_internal = internal[sector]
+                        sign = -1.0 if sector is Sector.HOLE else 1.0
+                        total_gpu = cp.zeros((order_count, nmo, nmo), dtype=cp.complex128)
+                        for start in range(0, sector_internal.size, eff_block):
+                            stop = min(start + eff_block, sector_internal.size)
+                            orb_block = sector_internal[start:stop]
+                            bsz = orb_block.size
+                            e_gpu = cp.asarray(reference.mo_energy[orb_block], dtype=cp.float64)
+                            freqs = e_gpu[:, None] + sign * nodes_gpu[None, :]
+                            offsets = freqs - mapping.center
+                            cayley = (offsets + 1j * mapping.scale) / (
+                                offsets - 1j * mapping.scale
+                            )
+                            powers = cp.empty(
+                                (bsz, order_count, node_count), dtype=cp.complex128
+                            )
+                            powers[:, 0, :] = 1.0
+                            for m_ord in range(order):
+                                powers[:, m_ord + 1, :] = powers[:, m_ord, :] * cayley
+                            power_rows = bsz * order_count
+                            upper_p = (
+                                powers[:, :, upper_gpu] * qweights_gpu[None, None, upper_gpu]
+                            ).reshape(power_rows, local_node_count)
+                            lower_p = (
+                                powers[:, :, lower_idx_gpu]
+                                * qweights_gpu[None, None, lower_idx_gpu]
+                            ).reshape(power_rows, local_node_count).conj()
+                            stacked_p = cp.concatenate((upper_p, lower_p), axis=0)
+                            del e_gpu, freqs, offsets, cayley, powers, upper_p, lower_p
+                            if tier == "vram":
+                                stacked_flat_tri = cp.matmul(stacked_p, projected_tri)
+                            else:
+                                stacked_flat_tri = cp.zeros(
+                                    (2 * power_rows, n_tri),
+                                    dtype=cp.complex128,
+                                )
+                                for n0 in range(0, local_node_count, stream_nodes):
+                                    n1 = min(n0 + stream_nodes, local_node_count)
+                                    chunk_gpu = cp.asarray(projected_tri[n0:n1])
+                                    stacked_flat_tri += cp.matmul(stacked_p[:, n0:n1], chunk_gpu)
+                                    del chunk_gpu
+                            del stacked_p
+                            aux_tri_flat = stacked_flat_tri[:power_rows]
+                            partner_tri_flat = stacked_flat_tri[power_rows:]
+                            cp.conjugate(partner_tri_flat, out=partner_tri_flat)
+                            aux_tri_flat += partner_tri_flat
+                            del partner_tri_flat
+                            aux_tri = aux_tri_flat.reshape(bsz, order_count, n_tri)
+
+                            if factors_orb_gpu is None:
+                                ext_block_host = np.ascontiguousarray(
+                                    resolvent.factors[:, :, orb_block].transpose(2, 1, 0)
+                                )
+                                ext_block_gpu = cp.asarray(ext_block_host, dtype=cp.float64)
+                                del ext_block_host
+                            else:
+                                ext_block_gpu = None
+
+                            for loc_i, orb in enumerate(orb_block):
+                                _unpack_upper_triangle(aux_tri[loc_i], tri_r, tri_c, aux_orb)
+                                ext_gpu = (
+                                    factors_orb_gpu[int(orb)]
+                                    if factors_orb_gpu is not None
+                                    else ext_block_gpu[loc_i]
+                                )
+                                _gpu_contract_external(
+                                    ext_gpu,
+                                    aux_orb,
+                                    mixed=mixed,
+                                    out=contrib_buf,
+                                )
+                                total_gpu += contrib_buf
+                            if ext_block_gpu is not None:
+                                del ext_block_gpu
+                            del stacked_flat_tri, aux_tri_flat, aux_tri
+                        total_host = cp.asnumpy(total_gpu)
+                        if mixed:
+                            # FP32 contractions have ~1e-7 asymmetry on C_0; keep Hermitian.
+                            c0 = total_host[0]
+                            asym = float(np.linalg.norm(c0 - c0.conj().T, ord="fro"))
+                            scale = max(1.0, float(np.linalg.norm(c0, ord="fro")))
+                            if asym > 1.0e-5 * scale:
+                                _hermitian_zeroth(
+                                    total_host, 0, f"gpu {sector.name.lower()} physical-space"
+                                )
+                            total_host[0] = 0.5 * (c0 + c0.conj().T)
                         else:
-                            stacked_flat_tri = cp.zeros(
-                                (2 * power_rows, n_tri),
-                                dtype=cp.complex128,
-                            )
-                            for n0 in range(0, local_node_count, stream_nodes):
-                                n1 = min(n0 + stream_nodes, local_node_count)
-                                chunk_gpu = cp.asarray(projected_tri[n0:n1])
-                                stacked_flat_tri += cp.matmul(stacked_p[:, n0:n1], chunk_gpu)
-                                del chunk_gpu
-                        del stacked_p
-                        aux_tri_flat = stacked_flat_tri[:power_rows]
-                        partner_tri_flat = stacked_flat_tri[power_rows:]
-                        cp.conjugate(partner_tri_flat, out=partner_tri_flat)
-                        aux_tri_flat += partner_tri_flat
-                        del partner_tri_flat
-                        aux_tri = aux_tri_flat.reshape(bsz, order_count, n_tri)
-
-                        for loc_i, orb in enumerate(orb_block):
-                            _unpack_upper_triangle(aux_tri[loc_i], tri_r, tri_c, aux_orb)
-                            ext_gpu = cp.asarray(
-                                np.ascontiguousarray(resolvent.factors[:, :, orb].T),
-                                dtype=cp.float64,
-                            )
-                            contrib_gpu = _gpu_contract_external(
-                                ext_gpu,
-                                aux_orb,
-                                mixed=mixed,
-                            )
-                            total_gpu += contrib_gpu
-                            del ext_gpu, contrib_gpu
-                        del stacked_flat_tri, aux_tri_flat, aux_tri
-                    total_host = cp.asnumpy(total_gpu)
-                    if mixed:
-                        # FP32 contractions have ~1e-7 roundoff asymmetry on C_0; keep Hermitian.
-                        c0 = total_host[0]
-                        asym = float(np.linalg.norm(c0 - c0.conj().T, ord="fro"))
-                        scale = max(1.0, float(np.linalg.norm(c0, ord="fro")))
-                        if asym > 1.0e-5 * scale:
                             _hermitian_zeroth(
                                 total_host, 0, f"gpu {sector.name.lower()} physical-space"
                             )
-                        total_host[0] = 0.5 * (c0 + c0.conj().T)
-                    else:
-                        _hermitian_zeroth(
-                            total_host, 0, f"gpu {sector.name.lower()} physical-space"
-                        )
-                    totals_by_sector[sector] = total_host
-                    del total_gpu
+                        totals_by_sector[sector] = total_host
+                        del total_gpu
 
-            del aux_orb, nodes_gpu, qweights_gpu
+                del aux_orb, contrib_buf, nodes_gpu, qweights_gpu
+            finally:
+                if factors_orb_gpu is not None:
+                    del factors_orb_gpu
         finally:
             if isinstance(projected_tri, np.memmap):
                 mmap_obj = getattr(projected_tri, "_mmap", None)
