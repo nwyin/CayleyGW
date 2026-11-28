@@ -832,7 +832,8 @@ def test_gpu_three_tier_storage_selection_and_memmap_cleanup(tmp_path, monkeypat
     with contextlib.ExitStack() as stack:
         host_arr = gpu_contraction_module._allocate_projected_tri(4, 10, "host_ram", stack)
         assert isinstance(host_arr, np.ndarray) and not isinstance(host_arr, np.memmap)
-        assert host_arr.shape == (4, 10)
+        assert host_arr.shape == (2, 4, 10)
+        assert host_arr.dtype == np.float64
 
     created_paths: list[Path] = []
     with pytest.raises(RuntimeError, match="boom"):
@@ -841,7 +842,8 @@ def test_gpu_three_tier_storage_selection_and_memmap_cleanup(tmp_path, monkeypat
             assert isinstance(mm_arr, np.memmap)
             created_paths.append(Path(mm_arr.filename))
             assert created_paths[0].exists()
-            mm_arr[:] = 1.5 - 0.5j
+            mm_arr[0] = 1.5
+            mm_arr[1] = -0.5
             mm_arr.flush()
             mmap_obj = getattr(mm_arr, "_mmap", None)
             if mmap_obj is not None:
